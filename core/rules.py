@@ -2,6 +2,28 @@
 
 只依赖标准库，不调用大模型，可以单独跑、单独测。
 """
+from datetime import datetime
+
+# 代码启动（导入本模块）时取一次当前时间，作为自动场景的依据
+_START_TIME = datetime.now()
+
+
+def get_time_scene(now=None):
+    """按时间推断用餐场景：11:00-12:59 → 午餐，14:00-16:59 → 下午茶，其他时段返回 None。"""
+    hour = (now or _START_TIME).hour
+    if 11 <= hour < 13:
+        return "午餐"
+    if 14 <= hour < 17:
+        return "下午茶"
+    return None
+
+
+def apply_time_scene(profile, now=None):
+    """把时间推断出来的场景写进用户画像；不在上面两个时段则保持原样。"""
+    scene = get_time_scene(now)
+    if scene:
+        profile["用餐场景"] = scene
+    return profile
 
 
 def hard_filter(foods, profile):
@@ -35,7 +57,9 @@ def hard_filter(foods, profile):
 
 
 def score_food(food, profile):
-    """天气/距离/场景打分，返回 (分数, 得分原因列表)"""
+    """天气/距离/场景打分，返回 (分数, 得分原因列表)。
+    最后一个原因固定为"最终得分N分"，便于打印出该菜品的最终得分。"""
+    apply_time_scene(profile)  # 先把时间推断的场景写进画像
     score = 0
     reasons = []
     weather = profile.get("天气")
@@ -56,4 +80,6 @@ def score_food(food, profile):
     if scene and scene in food["适宜场景"]:
         score += 10
         reasons.append(f"适合{scene}+10")
+    # 最后一条固定带上最终得分，方便直接打印/查看
+    reasons.append(f"最终得分{score}分")
     return score, reasons
