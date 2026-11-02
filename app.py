@@ -5,16 +5,48 @@
 本文件只负责终端交互；规则在 core/rules.py，大模型调用在 core/ai_utils.py。
 """
 import json
+from datetime import datetime
 from pathlib import Path
 
 from core.ai_utils import extract_profile, ai_pick, vprint
 from core.rules import hard_filter, score_food
+
+HISTORY_PATH = Path(__file__).with_name("history.json")
 
 
 def load_foods():
     """读取菜品库"""
     path = Path(__file__).with_name("foods.json")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save_history(food_id, weight):
+    """把最终选择的菜品 id、日期和权重追加到 history.json"""
+    try:
+        records = json.loads(HISTORY_PATH.read_text(encoding="utf-8"))
+        if not isinstance(records, list):
+            records = []
+    except (FileNotFoundError, json.JSONDecodeError):
+        records = []
+    records.append({
+        "id": food_id,
+        "date": datetime.now().strftime("%Y-%m-%d"),
+        "weight": weight,
+    })
+    HISTORY_PATH.write_text(
+        json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
+def match_chosen_food(ans, picks, foods):
+    """从用户回答中匹配菜名：先匹配本轮推荐，再匹配整个菜品库"""
+    for food, _ in picks:
+        if food["名称"] in ans:
+            return food
+    for food in foods:
+        if food["名称"] in ans:
+            return food
+    return None
 
 
 # ---------------- 推荐主流程 ----------------
@@ -92,7 +124,14 @@ def main():
         if any(k in ans for k in neg_keywords):
             question = "想吃点什么？"
             continue  # 不满意，再来一轮
-        break  # 满意（或空回答），结束
+
+        # 满意，结束：记录选择历史
+        chosen = match_chosen_food(ans, picks, foods) if ans else None
+        if chosen:
+            save_history(chosen["id"], 5)   # 明确输入菜名，权重 +5
+        else:
+            save_history(picks[0][0]["id"], 1)  # 未明确输入，首选推荐权重 +1
+        break
 
 
 if __name__ == "__main__":

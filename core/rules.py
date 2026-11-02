@@ -2,10 +2,33 @@
 
 只依赖标准库，不调用大模型，可以单独跑、单独测。
 """
+import json
 from datetime import datetime
+from pathlib import Path
 
 # 代码启动（导入本模块）时取一次当前时间，作为自动场景的依据
 _START_TIME = datetime.now()
+
+_HISTORY_PATH = Path(__file__).resolve().parent.parent / "history.json"
+
+
+def _load_history_weights():
+    """读取 history.json，按菜品 id 汇总权重；文件缺失/损坏时返回空表。"""
+    try:
+        records = json.loads(_HISTORY_PATH.read_text(encoding="utf-8"))
+        if not isinstance(records, list):
+            return {}
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+    weights = {}
+    for r in records:
+        if isinstance(r, dict) and "id" in r:
+            weights[r["id"]] = weights.get(r["id"], 0) + r.get("weight", 0)
+    return weights
+
+
+# 启动时加载一次历史选择权重，供打分使用
+_HISTORY_WEIGHTS = _load_history_weights()
 
 
 def get_time_scene(now=None):
@@ -80,6 +103,12 @@ def score_food(food, profile):
     if scene and scene in food["适宜场景"]:
         score += 10
         reasons.append(f"适合{scene}+10")
+    # 历史选择加权：history.json 中该菜品累计权重 ×10 加分（如权重 5 → +50）
+    weight = _HISTORY_WEIGHTS.get(food["id"], 0)
+    if weight:
+        bonus = weight * 10
+        score += bonus
+        reasons.append(f"历史偏好+{bonus}")
     # 最后一条固定带上最终得分，方便直接打印/查看
     reasons.append(f"最终得分{score}分")
     return score, reasons
