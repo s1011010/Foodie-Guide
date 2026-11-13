@@ -45,9 +45,13 @@ def run_full_pipeline(user_text, foods):
     scored = [(f, *score_food(f, profile)) for f in filtered]
     scored.sort(key=lambda x: x[1], reverse=True)
     top5 = scored[:5]
-    picks = ai_pick([f for f, _, _ in top5], profile, user_text)
-    if not picks:  # AI 失败 → 降级取规则 Top3
-        picks = [(f, "；".join(rs) or "符合口味和预算") for f, _, rs in top5[:3]]
+    # 建 id → (score, reasons) 映射，把 ai_pick 返回的 food 查回打分详情
+    top5_scores = {f["id"]: (s, rs) for f, s, rs in top5}
+    ai_result = ai_pick([f for f, _, _ in top5], profile, user_text)
+    if ai_result:  # AI 成功 → 合并成三元组 (food, score, reasons)
+        picks = [(f, *top5_scores[f["id"]]) for f, _ in ai_result]
+    else:  # AI 失败 → 降级取规则 Top3，直接用 scored 三元组
+        picks = [(f, s, rs) for f, s, rs in top5[:3]]
     return True, picks[:3], filtered, profile, None
 
 def pick_next_batch(filtered, profile, user_text, excluded_ids):
@@ -61,8 +65,7 @@ def pick_next_batch(filtered, profile, user_text, excluded_ids):
         return [], False
     scored = [(f, *score_food(f, profile)) for f in pool]
     scored.sort(key=lambda x: x[1], reverse=True)
-    top3 = scored[:3]
-    picks = [(f, "符合当前口味") for f, _, _ in top3]
+    picks = scored[:3]  # 直接用三元组 (food, score, reasons)
     return picks, cycled
 
 # ---------- UI 小工具（不动业务逻辑）----------
@@ -88,9 +91,14 @@ def _food_emoji(name):
 
 
 @st.dialog("菜品详情")
-def show_detail(food, reason):
-    st.markdown(f"## {_food_emoji(food['名称'])} {food['名称']}　💰 ¥{food['价格']}")
-    st.info(f"**推荐理由：** {reason}")
+def show_detail(food, score, reasons):
+    st.markdown(
+        f"## {_food_emoji(food['名称'])} {food['名称']}　💰 ¥{food['价格']}"
+        f" <span style='color:#FF6B35;font-size:22px;'>⭐ {score}分</span>",
+        unsafe_allow_html=True,
+    )
+    display_reasons = reasons[:-1] if reasons and "最终得分" in reasons[-1] else reasons
+    st.info("**推荐理由：**\n" + "  \n".join(f"• {r}" for r in display_reasons))
     st.divider()
 
     # 两列排布属性，挑关键字段展示
@@ -192,7 +200,7 @@ if start_clicked:
             st.session_state.last_picks = picks
             st.session_state.last_filtered = filtered
             st.session_state.last_profile = profile
-            for food, _ in picks:
+            for food, _, _ in picks:
                 if food["id"] not in st.session_state.excluded_ids:
                     st.session_state.excluded_ids.append(food["id"])
 
@@ -210,7 +218,7 @@ if retry_clicked:
             )
         if picks:
             st.session_state.last_picks = picks
-            for food, _ in picks:
+            for food, _, _ in picks:
                 if food["id"] not in st.session_state.excluded_ids:
                     st.session_state.excluded_ids.append(food["id"])
             st.session_state.cycle_notice = cycled
@@ -218,15 +226,21 @@ if retry_clicked:
 # ---- 展示区（每次渲染都看 state，刷新就能看到最新）----
 if st.session_state.last_picks:
     st.subheader("今日推荐")
-    for i, (food, reason) in enumerate(st.session_state.last_picks, 1):
+    for i, (food, score, reasons) in enumerate(st.session_state.last_picks, 1):
         with st.container(border=True):
-            st.markdown(f"**{i}. {_food_emoji(food['名称'])} {food['名称']}** （¥{food['价格']}）")
-            st.info(reason)
+            st.markdown(
+                f"**{i}. {_food_emoji(food['名称'])} {food['名称']}** （¥{food['价格']}）"
+                f" <span style='color:#FF6B35;font-weight:bold;'>⭐ 推荐指数：{score}分</span>",
+                unsafe_allow_html=True,
+            )
+            display_reasons = reasons[:-1] if reasons and "最终得分" in reasons[-1] else reasons
+            reason_text = "  \n".join(f"• {r}" for r in display_reasons)
+            st.info(reason_text)
             if st.button("🔎 看看详情", key=f"detail_{food['id']}", use_container_width=True):
                 record_action(food["id"], "view")
                 st.session_state.detail_food = food
-                st.session_state.detail_reason = reason
-                show_detail(food, reason)
+                st.session_state.detail_reason = reasons
+                show_detail(food, score, reasons)
 
 # ---- 换一批后触发 toast ----
 if st.session_state.cycle_notice:

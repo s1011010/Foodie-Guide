@@ -16,7 +16,7 @@ HISTORY_PATH = Path(__file__).with_name("history.json")
 
 def load_foods():
     """读取菜品库"""
-    path = Path(__file__).with_name("foods.json")
+    path = Path(__file__).resolve().parent / "foods_V2.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
