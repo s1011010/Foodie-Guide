@@ -34,15 +34,15 @@ for key, default in [
         st.session_state[key] = default
 
 # ---------- 两个内部流水线函数（不改 core/）----------
-def run_full_pipeline(user_text, foods):
+def run_full_pipeline(user_text, foods, user_forbid=None):
     """完整走一遍四步流水线，返回 (ok, picks, filtered, profile, error_msg)。"""
     profile = extract_profile(user_text)
     if not profile:
         return False, [], [], None, "没太听懂，能再说一遍吗？"
-    filtered = hard_filter(foods, profile)
+    filtered = hard_filter(foods, profile, user_forbid=user_forbid)
     if not filtered:
         return True, [], filtered, profile, "没有符合条件的菜品，换个说法试试吧。"
-    scored = [(f, *score_food(f, profile)) for f in filtered]
+    scored = [(f, *score_food(f, profile, user_text)) for f in filtered]
     scored.sort(key=lambda x: x[1], reverse=True)
     top5 = scored[:5]
     # 建 id → (score, reasons) 映射，把 ai_pick 返回的 food 查回打分详情
@@ -63,7 +63,7 @@ def pick_next_batch(filtered, profile, user_text, excluded_ids):
     pool = remaining if not cycled else filtered
     if not pool:
         return [], False
-    scored = [(f, *score_food(f, profile)) for f in pool]
+    scored = [(f, *score_food(f, profile, user_text)) for f in pool]
     scored.sort(key=lambda x: x[1], reverse=True)
     picks = scored[:3]  # 直接用三元组 (food, score, reasons)
     return picks, cycled
@@ -171,6 +171,15 @@ user_text = st.text_area(
     label_visibility="collapsed",
 )
 
+# 手动忌口输入框（可选，按逗号切分）
+forbid_text = st.text_input(
+    "🚫 有什么忌口吗？（用逗号分隔，如：香菜,牛肉）",
+    placeholder="有什么忌口的吗？（如：香菜,牛肉）",
+    label_visibility="collapsed",
+)
+# 解析忌口文本：按中英文逗号切分，去空格，去空串
+user_forbid = [w.strip() for w in forbid_text.replace("，", ",").split(",") if w.strip()]
+
 # 按钮行：左右并排，都始终显示
 col_start, col_retry = st.columns(2)
 with col_start:
@@ -189,7 +198,7 @@ if start_clicked:
             st.session_state.excluded_ids = []
             st.session_state.current_input = stripped
         with st.spinner("AI 正在为你挑选…"):
-            ok, picks, filtered, profile, msg = run_full_pipeline(stripped, foods)
+            ok, picks, filtered, profile, msg = run_full_pipeline(stripped, foods, user_forbid=user_forbid)
         if not ok:
             st.warning(msg)
             st.session_state.last_picks = []

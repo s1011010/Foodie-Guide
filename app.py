@@ -74,7 +74,7 @@ def recommend(user_text, foods, excluded_ids=None):
         return True, []
 
     # --- 第3步：规则打分 Top5 ---
-    scored = [(f, *score_food(f, profile)) for f in filtered]
+    scored = [(f, *score_food(f, profile, user_text)) for f in filtered]
     scored.sort(key=lambda x: x[1], reverse=True)
     top5 = scored[:5]
     vprint("[3] 规则打分 Top5：")
