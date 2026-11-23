@@ -16,7 +16,7 @@ HISTORY_PATH = Path(__file__).with_name("history.json")
 
 def load_foods():
     """读取菜品库"""
-    path = Path(__file__).resolve().parent / "foods_V2.json"
+    path = Path(__file__).resolve().parent / "foods_V3.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -66,7 +66,7 @@ def recommend(user_text, foods, excluded_ids=None):
     vprint(f"    画像：{json.dumps(profile, ensure_ascii=False)}")
 
     # --- 第2步：硬性过滤 ---
-    filtered = hard_filter(available_foods, profile)
+    filtered = hard_filter(available_foods, profile, user_text=user_text)
     names = "、".join(f["名称"] for f in filtered) or "无"
     vprint(f"[2] 硬性过滤后剩 {len(filtered)} 个（{names}）")
     if not filtered:

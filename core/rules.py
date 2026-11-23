@@ -3,6 +3,7 @@
 只依赖标准库，不调用大模型，可以单独跑、单独测。
 """
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -41,9 +42,99 @@ def apply_time_scene(profile, now=None):
     return profile
 
 
-def hard_filter(foods, profile, user_forbid=None):
-    """忌口命中剔除；预算不在区间剔除；口味无交集剔除；手动输入的忌口也一并剔除。
+# ---- 明确食材识别：用户点名某样食材时，只保留含该食材的菜 ----
+_INGREDIENT_TRIGGER = re.compile(
+    r"(?:想吃|想喝|想来|吃点|喝点|来点|来份|来碗|来一个|要份|要碗|要个|给我来|有没有)"
+    r"(?:点|些|个|份|碗|一份|一碗|一点|一杯|一只)?"
+    r"([^，,。.！!？?、；;：\s]{1,12})"
+)
+
+# 出现这些词说明是“不要/不想”，不算明确想吃
+_NEGATIVE_WORDS = ("不吃", "不喝", "不要", "别", "没有", "忌", "免", "少放")
+
+
+def _extract_target_ingredient(user_text, foods):
+    """从用户原话里识别“明确点名的食材”。
+
+    只在“想吃X / 来点X / 有没有X”这类诉求片段里找，且片段必须命中菜品库里
+    真实出现过的食材名（数据驱动，避免把“清淡”“便宜”当成食材）。
+    找不到明确食材时返回 None。
+    """
+    if not user_text:
+        return None
+    vocab = set()
+    for food in foods:
+        for key in ("含食材", "主要食材"):
+            for ing in food.get(key) or []:
+                if ing:
+                    vocab.add(ing)
+    if not vocab:
+        return None
+
+    for match in _INGREDIENT_TRIGGER.finditer(user_text):
+        segment = match.group(1)
+        # 否定语境：不想吃 / 不要 / 别来，跳过
+        if any(word in segment for word in _NEGATIVE_WORDS):
+            continue
+        if user_text[max(0, match.start() - 1):match.start()] in ("不", "别", "没"):
+            continue
+        hits = [ing for ing in vocab if ing in segment]
+        if hits:
+            return max(hits, key=len)
+    return None
+
+
+def _food_has_ingredient(food, target):
+    """菜品是否真的含有该食材（只看含食材 / 主要食材，不做模糊联想）。"""
+    ingredients = set(food.get("含食材") or []) | set(food.get("主要食材") or [])
+    return target in ingredients
+
+
+# ---- 明确菜系识别：用户点名某个菜系时，只保留该菜系的菜 ----
+def _cuisine_negated(user_text, index):
+    """菜系词前面出现否定词（不想吃川菜）时，不算明确想吃该菜系。"""
+    prefix = user_text[max(0, index - 3):index]
+    return any(word in prefix for word in ("不", "别", "忌", "没", "免"))
+
+
+def _extract_target_cuisine(user_text, foods):
+    """从用户原话里识别“明确点名的菜系”，返回菜系名；没有则返回 None。
+
+    以菜品库里真实存在的菜系为词表，兼容三种说法：
+      1) 菜系名原样出现：川渝 / 中式家常
+      2) 用户多说了“菜”字：菜系“东北” ← 用户说“东北菜”
+      3) 菜系自带“菜”字：菜系“广西菜” ← 用户说“广西”
+    """
+    if not user_text:
+        return None
+    vocab = {food.get("菜系") for food in foods if food.get("菜系")}
+    if not vocab:
+        return None
+
+    best = None
+    for cuisine in vocab:
+        core = cuisine[:-1] if cuisine.endswith("菜") and len(cuisine) > 2 else cuisine
+        for token in {cuisine, core, core + "菜"}:
+            if not token:
+                continue
+            start = user_text.find(token)
+            if start == -1:
+                continue
+            if _cuisine_negated(user_text, start):
+                continue
+            if best is None or len(token) > len(best[1]):
+                best = (cuisine, token)
+            break
+    return best[0] if best else None
+
+
+def hard_filter(foods, profile, user_text="", user_forbid=None):
+    """明确食材 / 明确菜系优先 → 忌口 → 手动忌口 → 预算 → 口味，逐条剔除。
     若对应字段为 null 或空，跳过该条件。
+
+    user_text: 用户原话，用于识别“明确点名的食材 / 菜系”，可选。
+      识别到食材（如“想吃蜘蛛”）→ 只保留含该食材的菜；
+      识别到菜系（如“想吃东北菜”）→ 只保留该菜系的菜。
 
     user_forbid: 用户手动输入的忌口列表（已按逗号切分、去空格），可选。
       匹配逻辑（任一命中即剔除）：
@@ -66,7 +157,19 @@ def hard_filter(foods, profile, user_forbid=None):
     # 手动忌口（空列表或 None 时跳过）
     user_forbid = user_forbid or []
 
+    # 明确食材 / 明确菜系：命中后只留对应菜品
+    target_ingredient = _extract_target_ingredient(user_text, foods)
+    target_cuisine = _extract_target_cuisine(user_text, foods)
+
     for food in foods:
+        # ---- 明确食材优先 ----
+        if target_ingredient and not _food_has_ingredient(food, target_ingredient):
+            continue
+
+        # ---- 明确菜系优先 ----
+        if target_cuisine and food.get("菜系") != target_cuisine:
+            continue
+
         # ---- AI 提取的忌口 ----
         if taboos and (set(food["含食材"]) & set(taboos)):
             continue
@@ -105,7 +208,7 @@ def hard_filter(foods, profile, user_forbid=None):
 def score_food(food, profile, user_text=""):
     """多维度全量打分，返回 (分数, 得分原因列表)。
 
-    覆盖5大类规则（场景与时间 / 距离与便捷 / 健康与特殊人群 / 口味与情绪 / 健康特色细分），
+    覆盖4大类规则（场景与时间 / 健康与特殊人群 / 口味与情绪 / 健康特色细分），
     叠加天气适配、历史偏好分。每命中一条即追加形如 "理由+N分" 的原因。
     user_text 为用户原话，与 AI 抽取的今日需求合并后用于关键词匹配。
     """
@@ -116,8 +219,6 @@ def score_food(food, profile, user_text=""):
     # ---- 提取菜品字段 ----
     health_tags = food.get("健康标签") or []
     flavors = food.get("口味") or []
-    level = food.get("距离等级") or ""
-    walk_min = food.get("步行分钟", 99)
     suitable = food.get("适宜场景") or []
     spiciness = food.get("辣度") or ""
     category = food.get("品类") or ""
@@ -152,18 +253,10 @@ def score_food(food, profile, user_text=""):
         reasons.append(f"适合{scene}+10分")
 
     # ============================================================
-    # 2. 距离与便捷（最高+15）
-    #    - 距离等级为"近"（步行5分钟）：+10分
+    # 2. 便捷（最高+5）
     #    - 就餐方式包含"外带/外卖"，且用户说了"赶时间/带走"：+5分
-    #    （保留原有"中"距离 +5 作为兜底）
+    #    （已去掉距离加分：菜品库没有距离/步行分钟字段）
     # ============================================================
-    if level == "近" or walk_min <= 5:
-        score += 10
-        reasons.append("距离很近+10分")
-    elif level == "中" or walk_min <= 10:
-        score += 5
-        reasons.append("距离适中+5分")
-
     takeout_keywords = ("赶时间", "带走", "外带", "外卖", "打包")
     if any(m in ("外带", "外卖") for m in eat_methods) and \
        any(kw in text for kw in takeout_keywords):
@@ -286,6 +379,33 @@ def score_food(food, profile, user_text=""):
         reasons.append("满足蔬菜需求+15")
 
     # ============================================================
+    # 7. 菜系强匹配（用户原话直接子串包含 → +50，打破 AI 提取偏差）
+    #    双向匹配：菜品菜系名 出现在 user_text 里，或 菜系名每个字都在 user_text 里
+    # ============================================================
+    cuisine = food.get("菜系", "")
+    if cuisine:
+        if cuisine in user_text:
+            score += 50
+            reasons.append(f"满足{cuisine}菜系需求+50分")
+        else:
+            # 模糊：用户说"川菜" vs 菜系"川渝" → 菜系两字都在 user_text 里
+            c_chars = [c for c in cuisine if c.strip()]
+            if len(c_chars) >= 2 and all(c in user_text for c in c_chars):
+                score += 50
+                reasons.append(f"满足{cuisine}菜系需求+50分")
+
+    # ============================================================
+    # 8. 精准食材强匹配（用户原话直接子串包含 → +60，打破 AI 提取偏差）
+    #    命中 菜品主要食材 的任意一项即加分，只加一次不叠加
+    # ============================================================
+    precise_ings = food.get("主要食材", []) or []
+    for ing in precise_ings:
+        if ing and ing in user_text:
+            score += 60
+            reasons.append(f"食材「{ing}」精确匹配+60分")
+            break
+
+    # ============================================================
     # 保留原有：历史偏好分
     # ============================================================
     weights = _load_history_weights()
@@ -293,11 +413,6 @@ def score_food(food, profile, user_text=""):
     if weight:
         score += weight
         reasons.append(f"符合您的历史偏好 +{weight}")
-
-    # ---- 封顶：超过 100 强制压到 100 ----
-    if score > 100:
-        reasons.append("（分数已封顶至100分）")
-        score = 100
 
     # 最后一条固定带上最终得分，方便直接打印/查看
     reasons.append(f"最终得分{score}分")
