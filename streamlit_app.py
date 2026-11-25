@@ -36,11 +36,6 @@ for key, default in [
         st.session_state[key] = default
 
 
-def _on_input_change():
-    """输入框内容变更回调：使旧推荐结果失效。"""
-    st.session_state.last_picks = []
-    st.session_state.condition_modified = True
-
 # ---------- 两个内部流水线函数（不改 core/）----------
 def run_full_pipeline(user_text, foods, user_forbid=None):
     """完整走一遍四步流水线，返回 (ok, picks, filtered, profile, error_msg)。"""
@@ -52,17 +47,10 @@ def run_full_pipeline(user_text, foods, user_forbid=None):
         return True, [], filtered, profile, "没有符合条件的菜品，换个说法试试吧。"
     scored = [(f, *score_food(f, profile, user_text)) for f in filtered]
     scored.sort(key=lambda x: x[1], reverse=True)
-    top5 = scored[:5]
-    # 建 id → (score, reasons) 映射，把 ai_pick 返回的 food 查回打分详情
-    top5_scores = {f["id"]: (s, rs) for f, s, rs in top5}
-    ai_result = ai_pick([f for f, _, _ in top5], profile, user_text)
-    if ai_result:  # AI 成功 → 合并成三元组 (food, score, reasons)
-        picks = [(f, *top5_scores[f["id"]]) for f, _ in ai_result]
-    else:  # AI 失败 → 降级取规则 Top3，直接用 scored 三元组
-        picks = [(f, s, rs) for f, s, rs in top5[:3]]
-    # 无论 AI 返回什么顺序，统一按规则分从高到低排列
-    picks.sort(key=lambda x: x[1], reverse=True)
-    return True, picks[:3], filtered, profile, None
+    # 直接取规则分 Top3，确保最高分的菜品一定入选
+    # （ai_pick 没纳入规则分，会漏掉真正的高分菜）
+    picks = scored[:3]
+    return True, picks, filtered, profile, None
 
 def pick_next_batch(filtered, profile, user_text, excluded_ids):
     """只挑没推过的菜，最多 3 个；全部推完返回空列表，绝不重复推荐。
@@ -101,11 +89,10 @@ def _food_emoji(name):
 
 
 @st.dialog("菜品详情")
-def show_detail(food, score, reasons):
+def show_detail(food, score, reasons, foods):
     # ---- 菜品图片（居中，宽度 400px 上限）----
     image_path = Path(__file__).resolve().parent / "images" / f"{food['id']}.jpg"
     if image_path.exists():
-        # 三列布局：空 | 图片 | 空 → 视觉居中，宽度限制在 400px
         left_spacer, img_col, right_spacer = st.columns([1, 3, 1])
         with img_col:
             st.image(str(image_path), use_container_width=True, width=400)
@@ -121,7 +108,7 @@ def show_detail(food, score, reasons):
     st.info("**推荐理由：**\n" + "  \n".join(f"• {r}" for r in display_reasons))
     st.divider()
 
-    # 两列排布属性，挑关键字段展示
+    # 两列排布属性
     left, right = st.columns(2)
     attrs_left = [
         ("菜系", food.get("菜系")),
@@ -142,11 +129,29 @@ def show_detail(food, score, reasons):
         for k, v in attrs_right:
             st.write(f"**{k}：** {v or '—'}")
 
-    # 健康标签 + 忌口，两行占满
+    # 健康标签 + 忌口
     if food.get("健康标签"):
         st.write(f"🏷️ **健康标签：** {'、'.join(food['健康标签'])}")
     if food.get("忌口标签"):
         st.write(f"⚠️ **注意：** {'、'.join(food['忌口标签'])}")
+
+    # ---- 推荐搭配 ----
+    pair_ids = food.get("推荐搭配") or []
+    if pair_ids:
+        pair_map = {f["id"]: f for f in foods}
+        pairs = [pair_map[pid] for pid in pair_ids if pid in pair_map]
+        if pairs:
+            st.divider()
+            st.write("🍽️ **推荐搭配**")
+            cols = st.columns(len(pairs))
+            for col, p in zip(cols, pairs):
+                with col:
+                    p_img = Path(__file__).resolve().parent / "images" / f"{p['id']}.jpg"
+                    if p_img.exists():
+                        st.image(str(p_img), use_container_width=True)
+                    st.markdown(
+                        f"{_food_emoji(p['名称'])} {p['名称']}　💰 ¥{p['价格']}"
+                    )
 
     st.divider()
     if st.button("✅ 就这个了", type="primary", use_container_width=True):
@@ -166,7 +171,7 @@ st.markdown("""
     .stApp {
         background-color: #FFF8E7;
     }
-    /* 输入框背景稍微加深一点，和页面背景区分开 */
+    /* 输入框背景稍微加深一点 */
     .stTextArea textarea,
     .stTextInput input {
         background-color: #F3EAD3 !important;
@@ -183,33 +188,34 @@ st.caption("说一句今天的情况，AI 帮你挑好吃的")
 
 foods = load_foods()
 
-# 大文本输入框
-user_text = st.text_area(
-    "今天怎么样？",
-    placeholder="比如：今天冷，想吃热乎的，预算20",
-    height=100,
-    label_visibility="collapsed",
-    key="user_text_area",
-    on_change=_on_input_change,
-)
+# 输入区：st.text_input 在 st.form 里天然支持 Enter 提交
+with st.form("recommend_form", border=False):
+    # 主输入框
+    user_text = st.text_input(
+        "今天怎么样？",
+        placeholder="比如：今天冷，想吃热乎的，预算20",
+        label_visibility="collapsed",
+        key="user_text_input",
+    )
 
-# 手动忌口输入框（可选，按逗号切分）
-forbid_text = st.text_input(
-    "🚫 有什么忌口吗？（用逗号分隔，如：香菜,牛肉）",
-    placeholder="有什么忌口的吗？（如：香菜,牛肉）",
-    label_visibility="collapsed",
-    key="forbid_input",
-    on_change=_on_input_change,
-)
-# 解析忌口文本：按中英文逗号切分，去空格，去空串
+    # 手动忌口输入框（可选）
+    forbid_text = st.text_input(
+        "🚫 有什么忌口吗？（用逗号分隔，如：香菜,牛肉）",
+        placeholder="有什么忌口的吗？（如：香菜,牛肉）",
+        label_visibility="collapsed",
+        key="forbid_input",
+    )
+
+    # 开始推荐按钮（form_submit_button：Enter 自动触发）
+    start_clicked = st.form_submit_button(
+        "🍽️ 开始推荐", type="primary", use_container_width=True
+    )
+
+# 解析忌口文本
 user_forbid = [w.strip() for w in forbid_text.replace("，", ",").split(",") if w.strip()]
 
-# 按钮行：左右并排，都始终显示
-col_start, col_retry = st.columns(2)
-with col_start:
-    start_clicked = st.button("🍽️ 开始推荐", type="primary", use_container_width=True)
-with col_retry:
-    retry_clicked = st.button("🔄 换一批", use_container_width=True)
+# 换一批按钮（独立在 form 外）
+retry_clicked = st.button("🔄 换一批", use_container_width=True)
 
 # ---- 开始推荐分支 ----
 if start_clicked:
@@ -217,13 +223,10 @@ if start_clicked:
     if not stripped:
         st.warning("请输入点什么再开始推荐~")
     else:
-        # 提交新请求 → 清除"条件已修改"标记
         st.session_state.condition_modified = False
-        # 输入变化 → 清空已推荐记录
         if stripped != st.session_state.current_input:
             st.session_state.excluded_ids = []
             st.session_state.current_input = stripped
-        # 排除已经推荐过的菜，保证不重复
         pool = [f for f in foods if f["id"] not in st.session_state.excluded_ids]
         if not pool:
             st.info("符合条件的菜都推完啦，换个词再问问我吧！")
@@ -266,19 +269,16 @@ if retry_clicked:
         else:
             st.session_state.cycle_notice = exhausted
 
-# ---- 展示区（每次渲染都看 state，刷新就能看到最新）----
+# ---- 展示区 ----
 if st.session_state.last_picks:
     st.subheader("今日推荐")
     for i, (food, score, reasons) in enumerate(st.session_state.last_picks, 1):
         with st.container(border=True):
-            # ① 顶部整行：菜名 + 价格 + 推荐指数
             st.markdown(
                 f"**{i}. {_food_emoji(food['名称'])} {food['名称']}** （¥{food['价格']}）"
                 f" <span style='color:#FF6B35;font-weight:bold;'>⭐ 推荐指数：{score}分</span>",
                 unsafe_allow_html=True,
             )
-
-            # ② 中间两列：左窄（图片）| 右宽（推荐理由）
             col1, col2 = st.columns([1, 2])
             image_path = str(Path(__file__).resolve().parent / "images" / f"{food['id']}.jpg")
             with col1:
@@ -290,24 +290,22 @@ if st.session_state.last_picks:
                 display_reasons = reasons[:-1] if reasons and "最终得分" in reasons[-1] else reasons
                 reason_text = "  \n".join(f"• {r}" for r in display_reasons)
                 st.info(reason_text)
-
-            # ③ 底部居中：查看详情按钮
             left_b, center_b, right_b = st.columns([1, 2, 1])
             with center_b:
                 if st.button("🔎 查看详情", key=f"detail_{food['id']}", use_container_width=True):
                     record_action(food["id"], "view")
                     st.session_state.detail_food = food
                     st.session_state.detail_reason = reasons
-                    show_detail(food, score, reasons)
+                    show_detail(food, score, reasons, foods)
 elif st.session_state.condition_modified:
     st.caption("*条件已修改，请重新点击【开始推荐】*")
 
-# ---- 换一批后触发 toast ----
+# ---- 换一批 toast ----
 if st.session_state.cycle_notice:
     st.toast("符合条件的菜都推完啦，换个词再问问我吧！", icon="⚠️")
-    st.session_state.cycle_notice = False  # 消耗掉，避免反复弹出
+    st.session_state.cycle_notice = False
 
-# ---- 用户确认菜品 → success 提示（消耗 confirmed_food）----
+# ---- 用户确认 success ----
 if st.session_state.confirmed_food:
     f = st.session_state.confirmed_food
     st.success(f"太棒了！已为您记下「{f['名称']}」（¥{f['价格']}），下次优先推荐 ✨")
