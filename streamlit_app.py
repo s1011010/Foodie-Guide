@@ -175,6 +175,7 @@ st.markdown("""
     .stTextArea textarea,
     .stTextInput input {
         background-color: #F3EAD3 !important;
+        resize: none !important;
     }
     /* 侧边栏也跟上，保持一致 */
     section[data-testid="stSidebar"] {
@@ -191,14 +192,15 @@ foods = load_foods()
 # 输入区：st.text_input 在 st.form 里天然支持 Enter 提交
 with st.form("recommend_form", border=False):
     # 主输入框
-    user_text = st.text_input(
+    user_text = st.text_area(
         "今天怎么样？",
         placeholder="比如：今天冷，想吃热乎的，预算20",
         label_visibility="collapsed",
+        height=100,
         key="user_text_input",
     )
 
-    # 手动忌口输入框（可选）
+    # 手动忌口输入框（单行）
     forbid_text = st.text_input(
         "🚫 有什么忌口吗？（用逗号分隔，如：香菜,牛肉）",
         placeholder="有什么忌口的吗？（如：香菜,牛肉）",
@@ -276,7 +278,7 @@ if st.session_state.last_picks:
         with st.container(border=True):
             st.markdown(
                 f"**{i}. {_food_emoji(food['名称'])} {food['名称']}** （¥{food['价格']}）"
-                f" <span style='color:#FF6B35;font-weight:bold;'>⭐ 推荐指数：{score}分</span>",
+                f" <span style='color:#FF6B35;font-weight:bold;'>⭐ {score}分</span>",
                 unsafe_allow_html=True,
             )
             col1, col2 = st.columns([1, 2])
