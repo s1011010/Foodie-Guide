@@ -99,6 +99,13 @@ def show_detail(food, score, reasons, foods):
     else:
         st.info("暂无图片")
 
+    if food.get("推荐语"):
+        st.markdown(
+            f"<span style='font-family:SimSun,\"宋体\",serif;font-weight:bold;"
+            f"font-size:18px;color:#5A3E1B;'>🍴 {food['推荐语']}</span>",
+            unsafe_allow_html=True,
+        )
+
     st.markdown(
         f"## {_food_emoji(food['名称'])} {food['名称']}　💰 ¥{food['价格']}"
         f" <span style='color:#FF6B35;font-size:22px;'>⭐ {score}分</span>",
@@ -281,6 +288,12 @@ if st.session_state.last_picks:
                 f" <span style='color:#FF6B35;font-weight:bold;'>⭐ {score}分</span>",
                 unsafe_allow_html=True,
             )
+            if food.get("推荐语"):
+                st.markdown(
+                    f"<span style='font-family:SimSun,\"宋体\",serif;font-weight:bold;"
+                    f"font-size:16px;color:#5A3E1B;'>🍴 {food['推荐语']}</span>",
+                    unsafe_allow_html=True,
+                )
             col1, col2 = st.columns([1, 2])
             image_path = str(Path(__file__).resolve().parent / "images" / f"{food['id']}.jpg")
             with col1:
