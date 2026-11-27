@@ -126,3 +126,76 @@ def ai_pick(top5, profile, user_text):
     except Exception as e:
         vprint(f"  [AI 精选] 失败：{e}")
         return []
+
+
+# ---------------- 第5步：追问 / 多轮对话 ----------------
+def ask_about_recommendations(prev_user_text, picks_context, follow_up,
+                              history=None, locked_food=None):
+    """把上一轮用户输入 + 上一轮推荐菜品 + 本轮追问 + 可选历史 发给大模型。
+    返回自然语言回答 str；失败返回 None。
+
+    picks_context: [{id, 名称, 价格, 口味, 辣度, 温度, 品类, 推荐语, 主要食材}, ...]
+    history: [(role, content), ...] 最近几轮历史，可选。
+    locked_food: dict 或 None —— 用户已"就这个了"锁定的那道菜；非 None 时 prompt 切换为专项模式。
+    """
+    if locked_food:
+        system_prompt = (
+            "你是校园美食助手的专属菜品顾问。用户已经从推荐列表里锁定了一道菜，"
+            "后续所有追问都应优先围绕这道锁定的菜品来回答，其它推荐菜品仅作为次要参考，"
+            "不得喧宾夺主。\n"
+            "回答语气要像专项服务专员，自然、口语化，每次不超过 120 字。\n"
+            "如果用户的问题明显偏离锁定菜品，礼貌提醒：我们目前优先聊您锁定的这道菜哦~"
+        )
+    else:
+        system_prompt = (
+            "你是校园美食推荐助手。用户已经拿到 3 个菜品推荐，现在围绕这些菜进行追问。"
+            "请结合用户最初的需求、三个菜品的信息和本次追问，用自然、口语化的中文回答，"
+            "每次回答不超过 120 字。如果问题与这三个菜无关或不适合回答，请温和引导。"
+        )
+
+    context = {
+        "用户最初的需求": prev_user_text,
+        "本轮追问": follow_up,
+        "当前推荐的菜品": picks_context,
+    }
+    if locked_food:
+        context["用户锁定的菜品（重点围绕它回答）"] = locked_food
+
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+    ]
+    # 把历史插在中间（system 和当前 user 之间），保留上下文连贯性
+    if history:
+        prev = []
+        for role, content in history:
+            if role in ("user", "assistant"):
+                prev.append({"role": role, "content": content})
+        # 历史插在 system 和当前 user 之间
+        messages = [messages[0]] + prev + [messages[1]]
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL, messages=messages, temperature=0.7,
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        vprint(f"  [AI 追问] 失败：{e}")
+        return None
+
+
+def build_picks_context(picks):
+    """把 run_full_pipeline 返回的 picks 列表精简成 ask_about_recommendations 需要的 context 格式。"""
+    out = []
+    for food, score, reasons in picks:
+        out.append({
+            "id": food["id"],
+            "名称": food["名称"],
+            "价格": food["价格"],
+            "口味": food.get("口味", []),
+            "辣度": food.get("辣度"),
+            "温度": food.get("温度"),
+            "品类": food.get("品类"),
+            "推荐语": food.get("推荐语") or "",
+            "主要食材": food.get("主要食材", []),
+        })
+    return out

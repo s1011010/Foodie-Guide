@@ -9,12 +9,12 @@ from pathlib import Path
 
 import streamlit as st
 
-from core.ai_utils import extract_profile, ai_pick
+from core.ai_utils import extract_profile, ai_pick, ask_about_recommendations, build_picks_context
 from core.history_manager import record_action
 from core.rules import hard_filter, score_food
 
 # ---------- 启动时只做一次无副作用的数据加载 ----------
-@st.cache_data
+@st.cache_data 
 def load_foods():
     path = Path(__file__).resolve().parent / "foods_V3.json"
     return json.loads(path.read_text(encoding="utf-8"))
@@ -31,6 +31,10 @@ for key, default in [
     ("detail_reason", None),        # 当前弹窗里的推荐理由
     ("confirmed_food", None),       # 用户刚确认的菜品 dict（success 用，消耗后清空）
     ("condition_modified", False),  # 用户修改了输入但未重新点击开始推荐的标记
+    ("followup_messages", []),      # 追问区的多轮历史 [{"role":..,"content":..}]
+    ("picks_context_cache", []),    # 上次推荐菜品的精简 context（给追问用）
+    ("focus_chat_input", False),    # 点击"就这个了"后置 True，触发 JS 聚焦 chat_input
+    ("locked_food_id", None),       # 用户已"锁定"的菜品 id（就这个了），持久化到换推荐才清
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
@@ -164,8 +168,11 @@ def show_detail(food, score, reasons, foods):
     if st.button("✅ 就这个了", type="primary", use_container_width=True):
         record_action(food["id"], "confirm")
         st.session_state.confirmed_food = food
+        st.session_state.locked_food_id = food["id"]   # 锁定当前菜，后续追问重点围绕它
         st.session_state.detail_food = None
         st.session_state.detail_reason = None
+        st.session_state.focus_chat_input = True
+        st.toast("✅ 已为您记下！请在下方框内继续问我，比如『配个饮料』", icon="🎉")
         st.rerun()
 
 
@@ -253,6 +260,9 @@ if start_clicked:
                 st.session_state.last_picks = picks
                 st.session_state.last_filtered = filtered
                 st.session_state.last_profile = profile
+                st.session_state.picks_context_cache = build_picks_context(picks)
+                st.session_state.followup_messages = []   # 换了新推荐，追问历史清空
+                st.session_state.locked_food_id = None     # 锁定的菜失效，跟着清
                 for food, _, _ in picks:
                     if food["id"] not in st.session_state.excluded_ids:
                         st.session_state.excluded_ids.append(food["id"])
@@ -271,6 +281,9 @@ if retry_clicked:
             )
         if picks:
             st.session_state.last_picks = picks
+            st.session_state.picks_context_cache = build_picks_context(picks)
+            st.session_state.followup_messages = []   # 换了新推荐，追问历史清空
+            st.session_state.locked_food_id = None     # 锁定的菜失效，跟着清
             for food, _, _ in picks:
                 if food["id"] not in st.session_state.excluded_ids:
                     st.session_state.excluded_ids.append(food["id"])
@@ -305,13 +318,82 @@ if st.session_state.last_picks:
                 display_reasons = reasons[:-1] if reasons and "最终得分" in reasons[-1] else reasons
                 reason_text = "  \n".join(f"• {r}" for r in display_reasons)
                 st.info(reason_text)
-            left_b, center_b, right_b = st.columns([1, 2, 1])
-            with center_b:
+            left_b, right_b = st.columns(2)
+            with left_b:
                 if st.button("🔎 查看详情", key=f"detail_{food['id']}", use_container_width=True):
                     record_action(food["id"], "view")
                     st.session_state.detail_food = food
                     st.session_state.detail_reason = reasons
                     show_detail(food, score, reasons, foods)
+            with right_b:
+                if st.button("✅ 就这个了", key=f"confirm_{food['id']}", type="primary", use_container_width=True):
+                    record_action(food["id"], "confirm")
+                    st.session_state.confirmed_food = food
+                    st.session_state.locked_food_id = food["id"]   # 锁定当前菜，后续追问重点围绕它
+                    st.session_state.detail_food = None
+                    st.session_state.detail_reason = None
+                    st.session_state.focus_chat_input = True
+                    st.toast("✅ 已为您记下！请在下方框内继续问我，比如『配个饮料』", icon="🎉")
+                    st.rerun()
+
+    # ---------- 追问 / 多轮对话区 ----------
+    if st.session_state.picks_context_cache:
+        st.divider()
+        head_col, reset_col = st.columns([6, 1])
+        with head_col:
+            st.subheader("💬 追问一下")
+            st.caption("围绕这 3 个推荐继续问，比如：哪个热量低？帮我配个喝的？")
+        with reset_col:
+            if st.button("🔄 开启新话题", use_container_width=True, help="清空对话历史，保留今日推荐菜品"):
+                st.session_state.followup_messages = []
+                st.rerun()
+
+        # 用户刚点击"就这个了"，在聊天框上方加一句绿色提示
+        if st.session_state.get("focus_chat_input"):
+            st.success("✅ 已确认，请在下方输入框继续追问我~")
+            st.session_state.focus_chat_input = False
+
+        # 历史消息渲染（每次 rerun 都从 session_state 重新画）
+        for msg in st.session_state.followup_messages:
+            with st.chat_message(msg["role"]):
+                st.markdown(msg["content"])
+
+        follow_up = st.chat_input(
+            "想要搭配菜品吗？或者问问别的…",
+            key="followup_chat",
+        )
+        if follow_up and follow_up.strip():
+            text = follow_up.strip()
+            st.session_state.followup_messages.append({"role": "user", "content": text})
+            history_tuples = [
+                (m["role"], m["content"])
+                for m in st.session_state.followup_messages[:-1]
+            ]
+            with st.spinner("AI 思考中…"):
+                # 找出锁定的菜品（如果有），告诉 AI 重点围绕它回答
+                locked_food = None
+                _lid = st.session_state.get("locked_food_id")
+                if _lid:
+                    for _f in st.session_state.picks_context_cache:
+                        if _f["id"] == _lid:
+                            locked_food = _f
+                            break
+                answer = ask_about_recommendations(
+                    prev_user_text=st.session_state.current_input,
+                    picks_context=st.session_state.picks_context_cache,
+                    follow_up=text,
+                    history=history_tuples[-6:],
+                    locked_food=locked_food,
+                )
+            if answer:
+                st.session_state.followup_messages.append({"role": "assistant", "content": answer})
+            else:
+                st.session_state.followup_messages.append({
+                    "role": "assistant",
+                    "content": "抱歉，我一时没答上来…可以换个说法试试吗？",
+                })
+            st.rerun()
+
 elif st.session_state.condition_modified:
     st.caption("*条件已修改，请重新点击【开始推荐】*")
 
