@@ -1,14 +1,14 @@
 """校园美食推荐助手 Demo（入口）
 
-只问用户一句"今天怎么样？"，AI 从自然语言中抽取饮食画像，
-再走 硬性过滤 → 规则打分 Top5 → AI 精选 3 个。
-本文件只负责终端交互；规则在 core/rules.py，大模型调用在 core/ai_utils.py。
+只问用户一句"今天怎么样？"，AI 仅抽取饮食画像，不参与选菜；
+随后走 偏好过滤 → 纯规则打分排序 → 直接输出前三名及完整明细。
+本文件只负责终端交互；规则在 core/rules.py，画像抽取在 core/ai_utils.py。
 """
 import json
 from datetime import datetime
 from pathlib import Path
 
-from core.ai_utils import extract_profile, ai_pick, vprint
+from core.ai_utils import extract_profile, vprint
 from core.rules import hard_filter, score_food
 
 HISTORY_PATH = Path(__file__).with_name("history.json")
@@ -16,7 +16,8 @@ HISTORY_PATH = Path(__file__).with_name("history.json")
 
 def load_foods():
     """读取菜品库"""
-    path = Path(__file__).resolve().parent / "foods_V3.json"
+    # 修正：统一使用 foods_v3.json
+    path = Path(__file__).resolve().parent / "foods_v3.json"
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -40,7 +41,8 @@ def save_history(food_id, weight):
 
 def match_chosen_food(ans, picks, foods):
     """从用户回答中匹配菜名：先匹配本轮推荐，再匹配整个菜品库"""
-    for food, _ in picks:
+    for item in picks:
+        food = item[0]
         if food["名称"] in ans:
             return food
     for food in foods:
@@ -73,27 +75,40 @@ def recommend(user_text, foods, excluded_ids=None):
         print("没有符合条件的菜品，换个说法试试吧。")
         return True, []
 
-    # --- 第3步：规则打分 Top5 ---
-    scored = [(f, *score_food(f, profile, user_text)) for f in filtered]
+    # --- 第3步：纯规则打分，直接取前三名 ---
+    scored = []
+    for food in filtered:
+        res = score_food(food, profile, user_text)
+        if isinstance(res, tuple) and len(res) >= 2:
+            final_score, reasons = res[0], res[1]
+            details = res[2] if len(res) > 2 else {}
+        else:
+            final_score, reasons, details = res, [], {}
+        scored.append((food, final_score, reasons, details))
+        
     scored.sort(key=lambda x: x[1], reverse=True)
-    top5 = scored[:5]
-    vprint("[3] 规则打分 Top5：")
-    for food, score, reasons in top5:
-        vprint(f"    {food['名称']}（{food['价格']}元）{score}分 ← {'，'.join(reasons) or '无加分'}")
+    top3 = scored[:3]
 
-    # --- 第4步：AI 精选 3 个 ---
-    vprint("[4] 调用 AI 精选…")
-    picks = ai_pick([f for f, _, _ in top5], profile, user_text)
-    if not picks:  # AI 失败 → 降级取规则 Top3
-        vprint("    AI 精选失败，降级为规则 Top3")
-        picks = [(f, "；".join(rs) or "符合口味和预算") for f, _, rs in top5[:3]]
+    vprint("[3] 纯规则打分 Top5（最终只按该顺序取前3）：")
+    for food, score, reasons, details in scored[:5]:
+        base = details.get('base_score', score) if isinstance(details, dict) else score
+        hist = details.get('history_score', 0) if isinstance(details, dict) else 0
+        vprint(f"    {food['名称']}（{food['价格']}元）基础{base} + 历史{hist} = {score}分")
 
-    # --- 最终输出（极简模式）---
-    print("\n🍽️ 今日推荐")
-    for i, (food, reason) in enumerate(picks[:3], 1):
-        print(f"  {i}. {food['名称']}（¥{food['价格']}）— {reason}")
+    # --- 最终输出 ---
+    print("\n🍽️ 今日推荐（100% 规则排序，AI 不参与选菜）")
+    for i, (food, score, reasons, details) in enumerate(top3, 1):
+        base = details.get('base_score', score) if isinstance(details, dict) else score
+        hist = details.get('history_score', 0) if isinstance(details, dict) else 0
+        print(f"\n  {i}. {food['名称']}（¥{food['价格']}）")
+        print(f"     基础分：{base} | 历史加分：{hist} | 最终总分：{score}")
+        for reason in reasons:
+            print(f"       · {reason}")
     print()
-    return True, picks[:3]
+    
+    # 返回格式需兼容后续逻辑
+    picks = [(food, "；".join(reasons)) for food, score, reasons, details in top3]
+    return True, picks
 
 
 def main():
@@ -109,28 +124,26 @@ def main():
 
         ok, picks = recommend(user_text, foods, excluded_ids)
         if not ok:
-            continue  # 抽取失败，重新问同一个问题
+            continue
 
         if not picks:
-            break  # 没有可推荐的了，结束
+            break
 
-        # 把本次推荐的三个排除，下一轮不再出现
-        for food, _ in picks:
+        for item in picks:
+            food = item[0]
             excluded_ids.add(food["id"])
 
-        # 询问用户是否满意
         ans = input("\n想好吃啥了吗？\n> ").strip()
         neg_keywords = ["不", "没", "否", "换", "算了"]
         if any(k in ans for k in neg_keywords):
             question = "想吃点什么？"
-            continue  # 不满意，再来一轮
+            continue
 
-        # 满意，结束：记录选择历史
         chosen = match_chosen_food(ans, picks, foods) if ans else None
         if chosen:
-            save_history(chosen["id"], 5)   # 明确输入菜名，权重 +5
+            save_history(chosen["id"], 5)
         else:
-            save_history(picks[0][0]["id"], 1)  # 未明确输入，首选推荐权重 +1
+            save_history(picks[0][0]["id"], 1)
         break
 
 

@@ -12,6 +12,12 @@ _START_TIME = datetime.now()
 
 _HISTORY_PATH = Path(__file__).resolve().parent.parent / "history.json"
 
+# 品类口语同义词：用户说的词 → 菜品「品类大类」
+_CATEGORY_ALIASES = {
+    "菜肴": ("菜肴", "炒菜", "硬菜", "正餐"),
+    "汤羹": ("汤羹", "汤类"),
+}
+
 
 def _load_history_weights():
     """读取 history.json，返回 {菜品id: 权重} 字典；文件缺失/为空/损坏时返回空表。"""
@@ -396,12 +402,18 @@ def score_food(food, profile, user_text=""):
 
     # ============================================================
     # 8. 品类强匹配（用户原话直接子串包含 → +50，打破 AI 提取偏差）
-    #    当用户明确说出某个品类名（如"轻食"、"主食"、"甜品"）时，
-    #    给匹配该品类的菜品大幅加分，与菜系强匹配同等级
+    #    细分品类名（如"甜品"）直接命中；
+    #    口语词（炒菜/硬菜/正餐/汤类）按品类大类映射后命中
     # ============================================================
+    big_category = food.get("品类大类") or ""
     if category and category in user_text:
         score += 50
         reasons.append(f"满足{category}品类需求+50分")
+    elif big_category and any(
+        word in user_text for word in _CATEGORY_ALIASES.get(big_category, ())
+    ):
+        score += 50
+        reasons.append(f"满足{big_category}品类需求+50分")
 
     # ============================================================
     # 9. 精准食材强匹配（用户原话直接子串包含 → +60，打破 AI 提取偏差）
