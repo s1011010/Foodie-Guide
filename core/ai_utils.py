@@ -132,15 +132,9 @@ def ai_pick(top5, profile, user_text):
 
 
 # ---------------- 第5步：追问 / 多轮对话 ----------------
-def ask_about_recommendations(prev_user_text, picks_context, follow_up,
-                              history=None, locked_food=None):
-    """把上一轮用户输入 + 上一轮推荐菜品 + 本轮追问 + 可选历史 发给大模型。
-    返回自然语言回答 str；失败返回 None。
-
-    picks_context: [{id, 名称, 价格, 口味, 辣度, 温度, 品类, 推荐语, 主要食材}, ...]
-    history: [(role, content), ...] 最近几轮历史，可选。
-    locked_food: dict 或 None —— 用户已"就这个了"锁定的那道菜；非 None 时 prompt 切换为专项模式。
-    """
+def _build_followup_messages(prev_user_text, picks_context, follow_up,
+                             history=None, locked_food=None):
+    """组装追问请求的 messages。"""
     if locked_food:
         system_prompt = (
             "你是校园美食助手的专属菜品顾问。用户已经从推荐列表里锁定了一道菜，"
@@ -176,6 +170,21 @@ def ask_about_recommendations(prev_user_text, picks_context, follow_up,
                 prev.append({"role": role, "content": content})
         # 历史插在 system 和当前 user 之间
         messages = [messages[0]] + prev + [messages[1]]
+    return messages
+
+
+def ask_about_recommendations(prev_user_text, picks_context, follow_up,
+                              history=None, locked_food=None):
+    """把上一轮用户输入 + 上一轮推荐菜品 + 本轮追问 + 可选历史 发给大模型。
+    返回自然语言回答 str；失败返回 None。
+
+    picks_context: [{id, 名称, 价格, 口味, 辣度, 温度, 品类, 推荐语, 主要食材}, ...]
+    history: [(role, content), ...] 最近几轮历史，可选。
+    locked_food: dict 或 None —— 用户已"就这个了"锁定的那道菜；非 None 时 prompt 切换为专项模式。
+    """
+    messages = _build_followup_messages(
+        prev_user_text, picks_context, follow_up, history, locked_food
+    )
     try:
         resp = client.chat.completions.create(
             model=MODEL, messages=messages, temperature=0.7,
@@ -184,6 +193,23 @@ def ask_about_recommendations(prev_user_text, picks_context, follow_up,
     except Exception as e:
         vprint(f"  [AI 追问] 失败：{e}")
         return None
+
+
+def ask_about_recommendations_stream(prev_user_text, picks_context, follow_up,
+                                     history=None, locked_food=None):
+    """流式版追问：逐块 yield 文本，前端可用于边生成边展示，显著降低等待感。"""
+    messages = _build_followup_messages(
+        prev_user_text, picks_context, follow_up, history, locked_food
+    )
+    stream = client.chat.completions.create(
+        model=MODEL, messages=messages, temperature=0.7, stream=True,
+    )
+    for chunk in stream:
+        if not chunk.choices:
+            continue
+        delta = chunk.choices[0].delta
+        if delta and delta.content:
+            yield delta.content
 
 
 def build_picks_context(picks):
