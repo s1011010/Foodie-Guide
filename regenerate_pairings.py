@@ -239,25 +239,8 @@ def pick_pair(food):
     return a["id"], b["id"]
 
 
-for f in foods:
-    f["推荐搭配"] = list(pick_pair(f))
-
-# ---------------- 写回文件（保持一对象一行的数组格式） ----------------
-text = "[\n" + ",\n".join(json.dumps(f, ensure_ascii=False) for f in foods) + "\n]\n"
-PATH.write_text(text, encoding="utf-8")
-
 # ---------------- 自检 ----------------
-by_id = {f["id"]: f for f in foods}
-pair_sets = [tuple(sorted(f["推荐搭配"])) for f in foods]
-dup_pairs = [k for k, v in Counter(pair_sets).items() if v > 1]
-bad_ids = [
-    f["id"] for f in foods
-    if len(f["推荐搭配"]) != 2
-    or any(p not in by_id for p in f["推荐搭配"])
-    or f["id"] in f["推荐搭配"]
-]
-
-def rule_stats():
+def rule_stats(by_id):
     soup_bad, breakfast_bad, sweet_bad = [], [], []
     for f in foods:
         partners = [by_id[p] for p in f["推荐搭配"]]
@@ -277,14 +260,43 @@ def rule_stats():
     spicy_total = sum(1 for f in foods if is_spicy(f))
     return soup_bad, breakfast_bad, sweet_bad, spicy_ok, spicy_total
 
-soup_bad, breakfast_bad, sweet_bad, spicy_ok, spicy_total = rule_stats()
-max_use = usage.most_common(5)
 
-print(f"已重写 {PATH.name}，共 {len(foods)} 条")
-print(f"重复组合数：{len(dup_pairs)}")
-print(f"非法搭配数：{len(bad_ids)}")
-print(f"粥/汤配到硬菜：{len(soup_bad)} {soup_bad[:5]}")
-print(f"早餐配到甜品：{len(breakfast_bad)} {breakfast_bad[:5]}")
-print(f"甜味菜配到苦饮：{len(sweet_bad)} {sweet_bad[:5]}")
-print(f"辣味菜配到解腻饮品：{spicy_ok}/{spicy_total}")
-print(f"搭配元素使用频次 Top5：{[(by_id[i]['名称'], c) for i, c in max_use]}")
+def main():
+    """重新生成「推荐搭配」并写回 foods_v3.json；可重复调用。"""
+    global used_pairs, usage
+    used_pairs = set()
+    usage = Counter()
+    random.seed(20261207)
+
+    for f in foods:
+        f["推荐搭配"] = list(pick_pair(f))
+
+    # ---------------- 写回文件（保持一对象一行的数组格式） ----------------
+    text = "[\n" + ",\n".join(json.dumps(f, ensure_ascii=False) for f in foods) + "\n]\n"
+    PATH.write_text(text, encoding="utf-8")
+
+    by_id = {f["id"]: f for f in foods}
+    pair_sets = [tuple(sorted(f["推荐搭配"])) for f in foods]
+    dup_pairs = [k for k, v in Counter(pair_sets).items() if v > 1]
+    bad_ids = [
+        f["id"] for f in foods
+        if len(f["推荐搭配"]) != 2
+        or any(p not in by_id for p in f["推荐搭配"])
+        or f["id"] in f["推荐搭配"]
+    ]
+
+    soup_bad, breakfast_bad, sweet_bad, spicy_ok, spicy_total = rule_stats(by_id)
+    max_use = usage.most_common(5)
+
+    print(f"已重写 {PATH.name}，共 {len(foods)} 条")
+    print(f"重复组合数：{len(dup_pairs)}")
+    print(f"非法搭配数：{len(bad_ids)}")
+    print(f"粥/汤配到硬菜：{len(soup_bad)} {soup_bad[:5]}")
+    print(f"早餐配到甜品：{len(breakfast_bad)} {breakfast_bad[:5]}")
+    print(f"甜味菜配到苦饮：{len(sweet_bad)} {sweet_bad[:5]}")
+    print(f"辣味菜配到解腻饮品：{spicy_ok}/{spicy_total}")
+    print(f"搭配元素使用频次 Top5：{[(by_id[i]['名称'], c) for i, c in max_use]}")
+
+
+if __name__ == "__main__":
+    main()

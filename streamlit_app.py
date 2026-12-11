@@ -11,6 +11,8 @@ from core.ai_utils import extract_profile, ask_about_recommendations_stream, bui
 from core.history_manager import record_action
 from core.rules import hard_filter, score_food
 
+HISTORY_PATH = Path(__file__).resolve().parent / "history.json"
+
 @st.cache_data 
 def load_foods():
     path = Path(__file__).resolve().parent / "foods_v3.json"
@@ -78,10 +80,64 @@ def _badge_row(label, items, bg, border, color, prefix=""):
     )
     st.markdown(f"**{label}：** {tags}", unsafe_allow_html=True)
 
+def _render_card_tags(food):
+    """在推荐卡片内部渲染紧凑型标签行"""
+    html_parts = []
+    
+    # 1. 口味标签 (暖色系)
+    for taste in (food.get("口味") or [])[:2]:
+        html_parts.append(
+            f"<span style='display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;"
+            f"border-radius:10px;background:#FFF7ED;border:1px solid #FDBA74;"
+            f"color:#C2410C;font-size:12px;font-weight:500;'>{taste}</span>"
+        )
+        
+    # 2. 主要食材标签 (大地色)
+    for ing in (food.get("主要食材") or [])[:2]:
+        html_parts.append(
+            f"<span style='display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;"
+            f"border-radius:10px;background:#FFF1D6;border:1px solid #F0C987;"
+            f"color:#5A3E1B;font-size:12px;font-weight:500;'>{ing}</span>"
+        )
+        
+    # 3. 健康/适合人群标签 (清爽色)
+    health = food.get("健康标签") or []
+    people = food.get("适合人群") or []
+    if health:
+        html_parts.append(
+            f"<span style='display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;"
+            f"border-radius:10px;background:#F0FDF4;border:1px solid #86EFAC;"
+            f"color:#15803D;font-size:12px;font-weight:500;'>{health[0]}</span>"
+        )
+    elif people:
+        html_parts.append(
+            f"<span style='display:inline-block;margin:2px 4px 2px 0;padding:2px 8px;"
+            f"border-radius:10px;background:#EFF6FF;border:1px solid #93C5FD;"
+            f"color:#1D4ED8;font-size:12px;font-weight:500;'>{people[0]}</span>"
+        )
+        
+    if html_parts:
+        st.markdown(
+            f"<div style='margin-top: 4px; margin-bottom: 10px; line-height: 1.6;'>{''.join(html_parts)}</div>",
+            unsafe_allow_html=True,
+        )
+
+def _format_reasons(reasons):
+    display_reasons = []
+    for r in reasons:
+        if r.startswith(("基础分", "最终总分", "最终得分")) or r == "(已达满分区)":
+            continue
+        if "历史" in r:
+            display_reasons.append(f"🕒 {r}")
+        elif "+60" in r or "+50" in r or "+30" in r or "命中" in r or "匹配" in r:
+            display_reasons.append(f"🔥 {r}")
+        else:
+            display_reasons.append(f"✅ {r}")
+    return display_reasons
+
 
 @st.dialog("菜品详情")
 def show_detail(food, score, reasons, foods):
-    # 弹窗内容统一放占位符里重绘，避免多次打开后残留旧元素（价格变黑、重复按钮等）
     body = st.empty()
     with body.container():
         _render_detail_body(food, score, reasons, foods)
@@ -92,7 +148,7 @@ def _render_detail_body(food, score, reasons, foods):
     if image_path.exists():
         left_spacer, img_col, right_spacer = st.columns([1, 3, 1])
         with img_col:
-            st.image(str(image_path), width=400)
+            st.image(str(image_path), use_container_width=True)
     else:
         st.caption("🍽️ 暂无图片")
 
@@ -104,11 +160,16 @@ def _render_detail_body(food, score, reasons, foods):
         )
 
     st.markdown(
-        f"## {_food_emoji(food['名称'])} {food['名称']}　💰 ¥{food['价格']}"
-        f" <span style='color:#FF6B35;font-size:22px;'>{_score_label(score)}</span>",
+        f"## {_food_emoji(food['名称'])} {food['名称']}　<span style='color:#FF6B35;font-size:22px;'>¥{food['价格']}</span>"
+        f" <span style='background:#FFF4E5;color:#FF6B35;padding:4px 12px;border-radius:20px;font-size:16px;font-weight:bold;float:right;'>{_score_label(score)}</span>",
         unsafe_allow_html=True,
     )
-    st.info("**推荐依据与打分明细：**\n" + "  \n".join(f"• {r}" for r in reasons))
+    st.divider()
+
+    st.markdown("**📊 推荐依据与打分明细：**")
+    formatted_reasons = _format_reasons(reasons)
+    for r in formatted_reasons:
+        st.markdown(f"- {r}")
     st.divider()
 
     big_cat = food.get("品类大类")
@@ -180,7 +241,7 @@ def _render_detail_body(food, score, reasons, foods):
             with col:
                 p_img = Path(__file__).resolve().parent / "images" / f"{p['id']}.jpg"
                 if p_img.exists():
-                    st.image(str(p_img), width=160)
+                    st.image(str(p_img), use_container_width=True)
                 st.markdown(
                     "<div style='display:inline-block;padding:8px 14px;border-radius:16px;"
                     "background:#FFF1D6;border:1px solid #F0C987;font-weight:600;"
@@ -188,8 +249,11 @@ def _render_detail_body(food, score, reasons, foods):
                     f"➕ {p['名称']} <span style='color:#FF6B35;'>(¥{p['价格']})</span></div>",
                     unsafe_allow_html=True,
                 )
-
-    st.divider()
+    
+    # 底部留白，防止按钮被切
+    st.write("")
+    st.write("")
+    
     if st.button(
         "✅ 就这个了",
         key=f"confirm_in_dialog_{food['id']}",
@@ -214,11 +278,26 @@ st.set_page_config(page_title="校园美食推荐助手", page_icon="🍽️")
 
 st.markdown("""
 <style>
-    .stApp { background-color: #FFF8E7; }
+    /* ---- 页面基本样式：侧边栏保持默认左侧布局 ---- */
+    .stApp, [data-testid="stAppViewContainer"] {
+        background-color: #FDFBF7;
+    }
+
+    /* 侧边栏与主区域统一背景色，去掉分割线和多余边框 */
+    [data-testid="stSidebar"],
+    [data-testid="stSidebarContent"],
+    [data-testid="stSidebarUserContent"],
+    [data-testid="stSidebarHeader"] {
+        background-color: #FDFBF7 !important;
+        border: none !important;
+        box-shadow: none !important;
+    }
+    [data-testid="stSidebar"] {
+        border-right: none !important;
+    }
     
-    /* 大框和忌口小框的边框 */
     .stTextArea textarea, .stTextInput input {
-        background-color: #F3EAD3 !important;
+        background-color: #F4EFE6 !important;
         resize: none !important;
         border: 2px solid #FFB08A !important;
         border-radius: 10px !important;
@@ -228,9 +307,40 @@ st.markdown("""
         box-shadow: 0 0 8px rgba(255, 107, 53, 0.2) !important;
     }
     
-    section[data-testid="stSidebar"] { background-color: #FFF5E1; }
+    div[data-testid="stDecoration"] { display: none; }
     
-    /* 追问输入框的边框 */
+    .stButton > button[kind="primary"], .stFormSubmitButton > button {
+        background-color: #FF6B35 !important; 
+        border: none !important;
+        color: white !important;
+        font-weight: bold !important;
+        border-radius: 10px !important;
+    }
+    .stButton > button[kind="primary"]:hover {
+        background-color: #E85A24 !important;
+        box-shadow: 0 4px 12px rgba(255,107,53,0.3) !important;
+    }
+
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        background-color: #FFFFFF !important;
+        border-radius: 16px !important;
+        box-shadow: 0 4px 16px rgba(0,0,0,0.04) !important;
+        border: 1px solid #F0E6D2 !important;
+        padding: 20px !important;
+        margin-bottom: 20px !important;
+        transition: transform 0.2s ease, box-shadow 0.2s ease !important;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"]:hover {
+        transform: translateY(-4px) !important;
+        box-shadow: 0 8px 24px rgba(255, 107, 53, 0.15) !important;
+        border-color: #FFB08A !important;
+    }
+
+    div[data-testid="stVerticalBlockBorderWrapper"] img {
+        border-radius: 12px !important;
+        object-fit: cover !important;
+    }
+
     div[data-testid="stChatInput"] {
         border: 2px solid #FFB08A !important;
         border-radius: 12px !important;
@@ -240,13 +350,58 @@ st.markdown("""
         border: 2px solid #FF6B35 !important;
         box-shadow: 0 0 8px rgba(255, 107, 53, 0.2) !important;
     }
+    
+    /* 确保弹窗底部有内边距，不被切掉 */
+    div[data-testid="stDialog"] > div > div > div {
+        padding-bottom: 20px !important;
+    }
 </style>
 """, unsafe_allow_html=True)
 
-st.title("🍽️ 校园美食推荐助手")
-st.caption("说一句今天的情况，AI 帮你挑好吃的")
-
+# ---------- 侧边栏：历史偏好 / 重新生成搭配 / 数据概览 ----------
 foods = load_foods()
+_food_map = {f["id"]: f for f in foods}
+
+with st.sidebar:
+    st.header("⚙️ 偏好设置")
+    st.write("系统会根据您的历史点餐记录，为您偏爱的事物加分。")
+
+    # 🏆 你的最爱 Top 3：读取 history.json，按权重降序
+    st.subheader("🏆 你的最爱 Top 3")
+    try:
+        _weights = json.loads(HISTORY_PATH.read_text(encoding="utf-8")) or {}
+    except Exception:
+        _weights = {}
+    _top3 = sorted(_weights.items(), key=lambda kv: kv[1], reverse=True)[:3]
+    if _top3:
+        for _rank, (_fid, _weight) in enumerate(_top3, start=1):
+            _name = _food_map.get(_fid, {}).get("名称", _fid)
+            st.write(f"{_rank}. {_name}（{_weight} 分）")
+    else:
+        st.caption("还没有记录，查看详情或选择菜品后会自动累计。")
+
+    if st.button("🗑️ 清空历史偏好", use_container_width=True):
+        try:
+            HISTORY_PATH.write_text("{}", encoding="utf-8")
+        except Exception:
+            pass
+        st.success("✅ 历史偏好已清空！")
+
+    if st.button("🔄 重新生成搭配", use_container_width=True):
+        try:
+            import regenerate_pairings
+            regenerate_pairings.main()
+            load_foods.clear()
+            st.success("✅ 推荐搭配已重新生成！")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"重新生成搭配失败：{exc}")
+
+    st.divider()
+    st.caption(f"📊 当前数据：{len(foods)} 道菜品，{len({f.get('品类大类') for f in foods})} 大品类")
+
+st.title("🍽️ 美食推荐助手")
+st.caption("说一句今天的情况，AI 帮你挑好吃的")
 
 user_text = st.text_area(
     "今天怎么样？",
@@ -365,9 +520,7 @@ if retry_clicked:
 all_res = st.session_state.all_scored_results
 idx = st.session_state.current_batch_index
 
-# 用空占位符承载推荐卡片：没有结果时会自动清空旧卡片
 results_area = st.empty()
-# 追问区同样放在占位符里，输入被清空时一并消失
 follow_area = st.empty()
 
 if all_res:
@@ -383,21 +536,26 @@ if all_res:
             for i, (food, score, reasons) in enumerate(current_picks, 1):
                 with st.container(border=True):
                     st.markdown(
-                        f"**{i}. {_food_emoji(food['名称'])} {food['名称']}** （¥{food['价格']}）"
-                        f" <span style='color:#FF6B35;font-weight:bold;'>{_score_label(score)}</span>",
+                        f"<div style='font-size:20px; font-weight:bold; color:#333; margin-bottom:8px;'>"
+                        f"{i}. {_food_emoji(food['名称'])} {food['名称']} "
+                        f"<span style='color:#FF6B35;font-size:16px;'>¥{food['价格']}</span>"
+                        f"<span style='background:#FFF4E5;color:#FF6B35;padding:4px 10px;border-radius:20px;font-size:14px;font-weight:bold;float:right;'>{_score_label(score)}</span>"
+                        f"</div>",
                         unsafe_allow_html=True,
                     )
                     if food.get("推荐语"):
                         st.markdown(
-                            f"<span style='font-family:SimSun,\"宋体\",serif;font-weight:bold;"
-                            f"font-size:16px;color:#5A3E1B;'>🍴 {food['推荐语']}</span>",
+                            f"<span style='font-family:SimSun,\"宋体\",serif;font-style:italic;font-size:15px;color:#666;'>🍴 {food['推荐语']}</span>",
                             unsafe_allow_html=True,
                         )
+                    
+                    st.write("")
+                    
                     col1, col2 = st.columns([1, 2])
                     image_path = str(Path(__file__).resolve().parent / "images" / f"{food['id']}.jpg")
                     with col1:
                         if os.path.exists(image_path):
-                            st.image(image_path, width=200)
+                            st.image(image_path, use_container_width=True)
                         else:
                             st.markdown(
                                 "<div style='height:130px;display:flex;align-items:center;"
@@ -406,13 +564,15 @@ if all_res:
                                 unsafe_allow_html=True,
                             )
                     with col2:
-                        display_reasons = [
-                            r for r in reasons
-                            if not r.startswith(("基础分", "最终总分", "最终得分"))
-                            and r != "(已达满分区)"
-                        ]
+                        # 👇 新增的标签行 👇
+                        _render_card_tags(food)
+                        
+                        formatted_reasons = _format_reasons(reasons)
                         st.markdown("**推荐理由**")
-                        st.markdown("\n".join(f"- {r}" for r in display_reasons))
+                        st.markdown("\n".join(f"- {r}" for r in formatted_reasons))
+                    
+                    st.write("")
+                    
                     left_b, right_b = st.columns(2)
                     with left_b:
                         if st.button("🔎 查看详情", key=f"detail_{food['id']}", use_container_width=True):
@@ -457,13 +617,10 @@ if all_res:
                 with st.chat_message(msg["role"]):
                     st.markdown(msg["content"])
 
-            # AI 回答的占位区放在输入框“上方”：
-            # 流式文字往下长，输入框始终在回答下方，并随内容变长自动下移
             answer_area = st.empty()
 
             follow_up = st.chat_input("想要搭配菜品吗？或者问问别的…", key="followup_chat")
             if follow_up and follow_up.strip():
-                # 先把用户问题记下并立即重跑一次，保证问题气泡先渲染到回答上方
                 st.session_state.followup_messages.append({"role": "user", "content": follow_up.strip()})
                 st.session_state.pending_question = follow_up.strip()
                 st.rerun()
@@ -481,7 +638,6 @@ if all_res:
                             locked_food = _f
                             break
 
-                # 流式输出到输入框上方的占位区
                 with answer_area.container():
                     with st.chat_message("assistant"):
                         try:
@@ -506,14 +662,7 @@ if st.session_state.cycle_notice:
     st.toast("符合条件的菜都推完啦，换个词再问问我吧！", icon="⚠️")
     st.session_state.cycle_notice = False
 
-if st.session_state.confirmed_food:
-    f = st.session_state.confirmed_food
-    st.success(f"太棒了！已为您记下「{f['名称']}」（¥{f['价格']}），下次优先推荐 ✨")
-    st.session_state.confirmed_food = None
-
-# ---- 菜品详情弹窗：固定入口渲染 ----
-# 所有卡片共用同一个弹窗位置，避免每张卡片各建一个弹窗导致内容叠加
-# （表现为价格颜色不一致、出现两个“就这个了”、一个框里两个菜名）
+# ---- 菜品详情弹窗 ----
 if st.session_state.pop("open_detail", False) and st.session_state.get("detail_food"):
     show_detail(
         st.session_state.detail_food,
@@ -522,30 +671,25 @@ if st.session_state.pop("open_detail", False) and st.session_state.get("detail_f
         foods,
     )
 
-# 一次性关闭请求：确认选菜后让前端把偶发残留的弹窗关掉
 if st.session_state.pop("close_detail", False):
     st.markdown(
         '<div id="st-close-dialog-request" style="display:none"></div>',
         unsafe_allow_html=True,
     )
 
-# ---------- 极简快捷键（大框、小框：Enter 直接开始推荐；Ctrl+Enter 换行）----------
+# ---------- 极简快捷键 ----------
 js_script = """
 <script>
 (function() {
     const doc = window.parent.document;
     const BIND = 'enterToStart';
-    // 每次 iframe（Streamlit 重跑会重建 components iframe）都用唯一令牌重新绑定，
-    // 避免旧上下文失效后残留的 dataset 标记导致新上下文跳过绑定
     const TOKEN = 'v' + Date.now() + Math.random().toString(36).slice(2, 6);
     let ctl = null;
 
-    // 只允许最新活跃的上下文处理按键，避免多个残留 iframe 重复处理（如 Ctrl+Enter 插入两条换行）
     function isActive() {
         return window.parent.__enterStartToken === TOKEN;
     }
 
-    // 点击“开始推荐”按钮（带重试：blur 提交后 Streamlit 可能重跑，按钮会被重建）
     function clickStart(tries) {
         tries = tries || 0;
         const btns = Array.from(doc.querySelectorAll('button'));
@@ -557,17 +701,15 @@ js_script = """
         if (tries < 25) setTimeout(() => clickStart(tries + 1), 100);
     }
 
-    // 先失焦提交（新版 Streamlit text_area 需 blur / Ctrl+Enter 才把值同步给后端），再点击开始推荐
     function commitAndStart(el) {
         el.blur();
         clickStart(0);
     }
 
-    // 大输入框：Enter -> 开始推荐；Ctrl/Cmd+Enter -> 换行
     function onTextareaKeydown(e) {
-        if (e.__autoApply) return;                       // 由脚本伪造的“应用”事件，交给 Streamlit 处理
+        if (e.__autoApply) return;                       
         if (!isActive()) return;
-        if (e.isComposing || e.keyCode === 229) return;  // 中文输入法候选选词时不触发
+        if (e.isComposing || e.keyCode === 229) return;  
         if (e.key !== 'Enter') return;
         const el = e.currentTarget;
         if (e.ctrlKey || e.metaKey) {
@@ -585,25 +727,22 @@ js_script = """
         }
     }
 
-    // 忌口小输入框：Enter -> 开始推荐
     function onInputKeydown(e) {
         if (!isActive()) return;
-        if (e.isComposing || e.keyCode === 229) return;  // 中文输入法候选选词时不触发
+        if (e.isComposing || e.keyCode === 229) return;  
         if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) {
             e.preventDefault(); e.stopPropagation();
             commitAndStart(e.currentTarget);
         }
     }
 
-    // 主输入框被清空后点击空白（失焦）时，把空值提交给 Streamlit，从而清空已推荐的菜
     function onTextareaBlur(e) {
         if (!isActive()) return;
         const el = e.currentTarget;
-        if (el.value.trim()) return;  // 还有内容，不清空
+        if (el.value.trim()) return;  
         const hasResults = Array.from(doc.querySelectorAll('button'))
             .some(b => b.innerText && b.innerText.includes('查看详情') && b.checkVisibility());
-        if (!hasResults) return;      // 当前没有推荐卡片，不用清空
-        // 伪造 Ctrl+Enter（Streamlit 的“应用”快捷键），让后端收到空值触发清空逻辑
+        if (!hasResults) return;      
         const ev = new KeyboardEvent('keydown', {
             key: 'Enter', code: 'Enter', ctrlKey: true,
             bubbles: true, cancelable: true
@@ -613,7 +752,7 @@ js_script = """
     }
 
     function bindAll() {
-        window.parent.__enterStartToken = TOKEN;   // 抢占处理权
+        window.parent.__enterStartToken = TOKEN;   
         const textarea = doc.querySelector('[data-testid="stTextAreaRootElement"] textarea')
             || Array.from(doc.querySelectorAll('textarea')).find(t => !t.closest('[data-testid="stChatInput"]'));
         const smallInput = doc.querySelector('input[placeholder*="忌口"]');
@@ -622,7 +761,6 @@ js_script = """
         const needSmall = smallInput && smallInput.dataset[BIND] !== TOKEN;
         if (!needTa && !needSmall) return;
 
-        // 重新绑定前先撤销本上下文的旧监听
         if (ctl) ctl.abort();
         ctl = new AbortController();
         const opts = { capture: true, signal: ctl.signal };
@@ -638,7 +776,6 @@ js_script = """
         }
     }
 
-    // 一次性关闭请求：确认选菜后自动点掉偶发残留的详情弹窗，全部消失后移除标记
     function closeRequestedDialog() {
         const req = doc.querySelector('#st-close-dialog-request');
         if (!req) return;
@@ -648,7 +785,7 @@ js_script = """
         if (btn && btn.isConnected) btn.click();
         const tries = (parseInt(req.dataset.tries || '0', 10) || 0) + 1;
         req.dataset.tries = tries;
-        if (tries > 30) req.remove();   // 最多重试约 9 秒，避免标记永久残留
+        if (tries > 30) req.remove();   
     }
 
     bindAll();
