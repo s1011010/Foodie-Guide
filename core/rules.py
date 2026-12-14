@@ -19,10 +19,14 @@ _CATEGORY_ALIASES = {
 }
 
 # 模糊需求映射表：用户原话中的需求词 → 可用于匹配菜品的特征词。
-# 匹配方式为「包含（in）」：特征词出现在菜品的 品类 / 品类大类 / 菜系 / 菜系大类
-# （或名称）里即算命中，因此“快餐”能命中菜系“西式快餐”，“家常菜”能命中
-# 品类“炒菜”和名称/食材里的“番茄、土豆”等家常菜。新增说法时直接加一行即可。
+# 特征词可匹配品类、菜系、口味、辣度、健康标签、食材及菜品名称；
+# 单字口味还会匹配对应口味字段，避免“甜”“辣”只命中分类而没有命中口味。
 FUZZY_DEMAND_MAP = {
+    "酸": ("酸", "酸味", "酸辣", "酸菜", "醋"),
+    "甜": ("甜", "甜品", "甜点", "蛋糕", "奶茶"),
+    "苦": ("苦", "苦瓜", "苦菊", "苦荞", "清热"),
+    "辣": ("辣", "中辣", "重辣", "川菜", "湘菜", "火锅"),
+    "咸": ("咸", "咸鲜", "卤", "酱香"),
     "快餐": ("快餐", "汉堡", "炸鸡", "薯条", "披萨", "热狗", "三明治", "卷饼"),
     "家常菜": ("炒菜", "番茄", "西红柿", "土豆", "青椒", "茄子"),
     "家常": ("炒菜", "番茄", "西红柿", "土豆", "青椒", "茄子"),
@@ -40,6 +44,17 @@ FUZZY_DEMAND_MAP = {
     "小吃": ("小吃", "街头小吃"),
     "西餐": ("西餐", "意式", "法式"),
     "轻食": ("沙拉", "轻食碗"),
+}
+
+# 口语需求 → 菜品健康标签 / 口味 / 辣度 / 品类中的标准词；斜杠表示任一命中。
+COLLOQUIAL_MAP = {
+    "少油少盐": "清淡",
+    "去油": "清淡",
+    "解腻": "清淡/酸",
+    "重口": "重辣/麻",
+    "没胃口": "酸/辣",
+    "顶饱": "主食",
+    "大口吃肉": "高蛋白",
 }
 
 # 模糊需求优先匹配的分类字段
@@ -165,12 +180,15 @@ def _extract_target_cuisine(user_text, foods):
 def _fuzzy_demand_hits(user_text):
     """返回原话中命中的模糊需求词（FUZZY_DEMAND_MAP 的 key），长的优先。
 
-    与明确菜系一样，命中位置前有否定词（不想吃快餐）时不算。
+    酸、甜、苦、辣、咸按去空格后的原话强制命中；其他词仍排除否定语境。
     """
     if not user_text:
         return []
-    hits = []
+    compact_text = re.sub(r"\s+", "", user_text)
+    hits = [key for key in ("酸", "甜", "苦", "辣", "咸") if key in compact_text]
     for key in FUZZY_DEMAND_MAP:
+        if key in hits:
+            continue
         start = user_text.find(key)
         while start != -1:
             if not _cuisine_negated(user_text, start):
@@ -183,17 +201,27 @@ def _fuzzy_demand_hits(user_text):
 def _food_matches_fuzzy_demand(food, demand_key):
     """菜品是否命中某个模糊需求词（包含关系，不做等于比较）。
 
-    特征词只要出现在 品类 / 品类大类 / 菜系 / 菜系大类的任意字段里即算命中；
-    长度 ≥2 的特征词还允许匹配菜品名称（如“汉堡”“炸鸡”），
-    单字特征词（如“汤”）不匹配名称，避免“酸梅汤 / 灌汤包”被误判。
+    分类和菜系字段使用包含匹配；口味、健康标签、辣度使用精确匹配；
+    食材允许包含匹配，长度 ≥2 的特征词还允许匹配菜品名称。
     """
     tokens = FUZZY_DEMAND_MAP.get(demand_key) or ()
     fields = [str(food.get(k) or "") for k in _FUZZY_TEXT_FIELDS]
+    exact_tags = set(food.get("口味") or []) | set(food.get("健康标签") or [])
+    spiciness = str(food.get("辣度") or "")
+    ingredients = [
+        str(item)
+        for key in ("含食材", "主要食材")
+        for item in (food.get(key) or [])
+    ]
     name = str(food.get("名称") or "")
     for token in tokens:
         if not token:
             continue
         if any(token in value for value in fields):
+            return True
+        if token in exact_tags or token == spiciness:
+            return True
+        if any(token in ingredient for ingredient in ingredients):
             return True
         if len(token) >= 2 and token in name:
             return True
@@ -239,18 +267,18 @@ def hard_filter(foods, profile, user_text="", user_forbid=None):
 
     result = []
     for food in foods:
+        # ---- 模糊需求一票否决（放在最前面，不匹配直接滚蛋）----
+        if demand_hits:
+            # 如果用户提了模糊需求，只要这个菜不匹配任意一个需求，直接滚蛋！
+            if not any(_food_matches_fuzzy_demand(food, key) for key in demand_hits):
+                continue
+
         # ---- 明确食材优先 ----
         if target_ingredient and not _food_has_ingredient(food, target_ingredient):
             continue
 
         # ---- 明确菜系优先 ----
         if target_cuisine and food.get("菜系") != target_cuisine:
-            continue
-
-        # ---- 模糊需求：针对 user_text 匹配，没命中直接剔除（不降级凑数）----
-        if demand_hits and not any(
-            _food_matches_fuzzy_demand(food, key) for key in demand_hits
-        ):
             continue
 
         # ---- AI 提取的忌口 ----
@@ -282,7 +310,11 @@ def hard_filter(foods, profile, user_text="", user_forbid=None):
         if budget and not (budget[0] <= food["价格"] <= budget[1]):
             continue
         # ---- 口味 ----
-        if taste_pref and not (set(food["口味"]) & set(taste_pref)):
+        # “清淡”在菜品库中属于健康标签，需与口味字段一起参与偏好匹配。
+        food_tastes = set(food.get("口味") or [])
+        if "清淡" in (food.get("健康标签") or []):
+            food_tastes.add("清淡")
+        if taste_pref and not (food_tastes & set(taste_pref)):
             continue
         result.append(food)
     return result
@@ -298,6 +330,15 @@ def score_food(food, profile, user_text=""):
     apply_time_scene(profile)  # 先把时间推断的场景写进画像
     score = 0
     reasons = []
+
+    # ---- 0. 模糊需求强加分（直接针对 user_text 原话，与 profile 无关）----
+    demand_hits = _fuzzy_demand_hits(user_text)
+    if demand_hits:
+        for key in demand_hits:
+            if _food_matches_fuzzy_demand(food, key):
+                score += 50
+                reasons.append(f"满足{key}需求+50分")
+                break
 
     # ---- 提取菜品字段 ----
     health_tags = food.get("健康标签") or []
@@ -316,6 +357,36 @@ def score_food(food, profile, user_text=""):
 
     # 原话 + AI 抽取的今日需求，合并后统一做关键词匹配
     text = user_text + " " + need
+
+    # ---- AI 健康意图：糖、脂限制只做双向打分，不再从原话猜测 ----
+    if profile.get("限制_糖") is True:
+        # 用户明确表达“甜”的正向需求时，不再惩罚高糖菜品。
+        if "高糖" in health_tags and "甜" not in demand_hits:
+            score -= 50
+            reasons.append("高糖警告-50")
+        if any(tag in health_tags for tag in ("低脂", "清淡")):
+            score += 30
+            reasons.append("低脂/清淡，符合低糖需求+30")
+
+    if profile.get("限制_脂") is True:
+        if any(tag in health_tags for tag in ("高热量", "重口味")):
+            score -= 50
+            reasons.append("高热量/重口味警告-50")
+        if any(tag in health_tags for tag in ("低脂", "清淡", "高蛋白")):
+            score += 50
+            reasons.append("低脂/清淡/高蛋白，符合低脂需求+50")
+
+    # ---- 口语同义转换：每个命中口语词最多加分一次 ----
+    standard_tags = set(health_tags) | set(flavors) | {
+        spiciness, category, food.get("品类大类") or ""
+    }
+    for phrase, mapped_text in COLLOQUIAL_MAP.items():
+        if phrase not in user_text:
+            continue
+        matched_tags = [tag for tag in mapped_text.split("/") if tag in standard_tags]
+        if matched_tags:
+            score += 30
+            reasons.append(f"口语「{phrase}」匹配{'/'.join(matched_tags)}+30")
 
     # ============================================================
     # 保留原有：天气适配（冷→热食 +20，热→凉食 +20）
@@ -371,32 +442,13 @@ def score_food(food, profile, user_text=""):
         reasons.append("学生上班族友好+5分")
 
     # ============================================================
-    # 4. 口味与情绪（最高+30）
-    #    - 用户提到"辣/重口"，且菜品辣度包含"中辣/重辣"：+20分
-    #    - 用户提到"甜/甜品/奶茶"，且菜品口味含"甜" 或 品类含"甜品/饮品"：+20分
-    #    - 用户提到"饿/顶饱/碳水"，且菜品品类为"主食"：+15分
-    #    - 用户提到"鲜/好吃/美味"，且菜品口味含"鲜"：+10分
+    # 4. 饱腹需求（最高+15）
+    #    酸、甜、苦、辣、咸统一由模糊需求匹配加分，不再重复设置口味加分。
     # ============================================================
-    if any(kw in text for kw in ("辣", "重口", "想吃辣")) and \
-       ("中辣" in spiciness or "重辣" in spiciness):
-        score += 20
-        reasons.append("满足辣味需求+20分")
-
-    sweet_kw = ("甜", "甜品", "奶茶", "甜点", "蛋糕")
-    if any(kw in text for kw in sweet_kw) and \
-       ("甜" in flavors or category in ("甜品", "饮品")):
-        score += 20
-        reasons.append("满足甜品需求+20分")
-
     if any(kw in text for kw in ("饿", "顶饱", "碳水", "管饱", "能吃饱")) and \
        category == "主食":
         score += 15
         reasons.append("碳水饱腹+15分")
-
-    if any(kw in text for kw in ("鲜", "好吃", "美味", "香")) and \
-       "鲜" in flavors:
-        score += 10
-        reasons.append("口味鲜美+10分")
 
     # ============================================================
     # 5. 健康特色细分（最高+20）
@@ -493,18 +545,7 @@ def score_food(food, profile, user_text=""):
         reasons.append(f"满足{big_category}品类需求+50分")
 
     # ============================================================
-    # 9. 模糊需求强匹配（快餐 / 家常菜 / 日料 / 喝汤 等 → +50）
-    #    与硬过滤共用 FUZZY_DEMAND_MAP，只加一次，取最具体的命中词
-    #    user_text 必须是用户原话（调用方传入），不能换成 AI 抽取的画像字段
-    # ============================================================
-    for demand_key in _fuzzy_demand_hits(user_text):
-        if _food_matches_fuzzy_demand(food, demand_key):
-            score += 50
-            reasons.append(f"满足{demand_key}需求+50分")
-            break
-
-    # ============================================================
-    # 10. 精准食材强匹配（用户原话直接子串包含 → +60，打破 AI 提取偏差）
+    # 9. 精准食材强匹配（用户原话直接子串包含 → +60，打破 AI 提取偏差）
     #    命中 菜品主要食材 的任意一项即加分，只加一次不叠加
     # ============================================================
     precise_ings = food.get("主要食材", []) or []
