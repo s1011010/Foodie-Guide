@@ -91,6 +91,35 @@ def apply_time_scene(profile, now=None):
 
 
 # ---- 明确食材识别：用户点名某样食材时，只保留含该食材的菜 ----
+# 泛称食材：用户只说“肉 / 菜 / 蔬菜”这类大类时走宽匹配。
+# 必须分类管理：泛肉词只匹配肉类/海鲜，泛菜词只匹配蔬菜/素食，理由也分开写。
+GENERIC_MEAT_WORDS = {"肉", "肉类", "荤菜", "肉食", "海鲜"}
+GENERIC_VEG_WORDS = {"菜", "蔬菜", "青菜", "素菜", "吃素"}
+GENERIC_MEAT_VEG = GENERIC_MEAT_WORDS | GENERIC_VEG_WORDS
+
+# 肉类/海鲜食材特征字
+# 肉类 / 海鲜 / 荤食关键词：含任一项即视为荤菜，泛蔬菜需求绝不放行
+MEAT_SEA = (
+    "鸡肉", "鸡腿", "鸡翅", "鸡胸", "鸡丝", "猪肉", "排骨", "牛肉", "肥牛",
+    "羊肉", "鸭肉", "鱼", "鱼片", "鱼排", "鱼丸", "虾", "虾仁", "海鲜", "蟹",
+    "鱿鱼", "花甲", "肥肠", "火腿", "培根", "叉烧", "肉末", "肉丸", "肉松",
+    "内脏", "鸭血",
+)
+
+# 蔬菜/素食食材特征字
+_VEG_HINTS = (
+    "菜", "番茄", "西红柿", "土豆", "茄子", "青椒", "黄瓜", "苦瓜", "豆芽",
+    "菌菇", "蘑菇", "香菇", "金针菇", "木耳", "豆腐", "萝卜", "芹菜", "莲藕",
+    "冬瓜", "南瓜", "山药", "秋葵", "海带", "玉米", "豌豆", "豆角", "毛豆",
+    "韭菜", "洋葱", "莴笋", "芦笋", "苦菊",
+)
+
+# 菜名里出现这些字，说明本身就是蔬菜/素菜（沙拉 / 豆腐 / 菌菇 / 凉菜…）
+_VEG_NAME_HINTS = (
+    "菜", "蔬", "沙拉", "素", "豆腐", "菌", "菇", "笋", "茄", "瓜", "豆",
+    "藕", "萝卜", "番茄", "土豆", "黄瓜",
+)
+
 _INGREDIENT_TRIGGER = re.compile(
     r"(?:想吃|想喝|想来|吃点|喝点|来点|来份|来碗|来一个|要份|要碗|要个|给我来|有没有)"
     r"(?:点|些|个|份|碗|一份|一碗|一点|一杯|一只)?"
@@ -100,13 +129,66 @@ _INGREDIENT_TRIGGER = re.compile(
 # 出现这些词说明是“不要/不想”，不算明确想吃
 _NEGATIVE_WORDS = ("不吃", "不喝", "不要", "别", "没有", "忌", "免", "少放")
 
+# 搭配语境：出现这些词时，原话里的食物只是搭配对象，不做食材硬过滤
+_PAIR_CONTEXT_WORDS = ("配个", "配点", "配份", "搭个", "搭点", "喝的", "饮料", "搭配")
+
+# 裸输入（不带“想吃”等动词）直查食材时，允许的最长字数
+_BARE_MAX_LEN = 8
+
+
+def _compact_text(user_text):
+    """去掉标点和空白，只保留文字/数字，便于裸输入直查。"""
+    return re.sub(r"[^\u4e00-\u9fffA-Za-z0-9]", "", user_text or "")
+
+
+def _trigger_segments(user_text):
+    """产出“想吃X / 来点X / 有没有X”里被点名的诉求片段（已剔除否定语境）。"""
+    if not user_text:
+        return
+    for match in _INGREDIENT_TRIGGER.finditer(user_text):
+        segment = match.group(1)
+        # 否定语境：不想吃 / 不要 / 别来，跳过
+        if any(word in segment for word in _NEGATIVE_WORDS):
+            continue
+        if user_text[max(0, match.start() - 1):match.start()] in ("不", "别", "没"):
+            continue
+        yield segment
+
+
+def _match_bare_ingredient(user_text, vocab):
+    """裸食材直查兜底：用户只输入“驴肉”“肉”“白菜”这类短语时也能识别。
+
+    限制条件（避免把长句、搭配语境误当食材需求）：
+      - 不含“配个 / 喝的 / 饮料 / 搭配”等搭配语境；
+      - 去标点空白后不超过 8 字；
+      - 否定语境（不吃驴肉）直接跳过。
+    专词要求 ≥2 字（避免“有点油”命中单字食材“油”），整句等于单字泛词/食材时除外。
+    """
+    compact = _compact_text(user_text)
+    if not compact or len(compact) > _BARE_MAX_LEN:
+        return None
+    if any(word in compact for word in _PAIR_CONTEXT_WORDS):
+        return None
+    if any(word in compact for word in _NEGATIVE_WORDS):
+        return None
+
+    hits = [
+        ing for ing in vocab
+        if ing in compact and (len(ing) >= 2 or ing == compact)
+    ]
+    if compact in GENERIC_MEAT_VEG:
+        hits.append(compact)
+    return max(hits, key=len) if hits else None
+
 
 def _extract_target_ingredient(user_text, foods):
     """从用户原话里识别“明确点名的食材”。
 
-    只在“想吃X / 来点X / 有没有X”这类诉求片段里找，且片段必须命中菜品库里
-    真实出现过的食材名（数据驱动，避免把“清淡”“便宜”当成食材）。
-    找不到明确食材时返回 None。
+    先按“想吃X / 来点X / 有没有X”这类诉求片段找：
+      - 专词：片段命中菜品库里真实出现过的食材名（数据驱动，避免把“清淡”“便宜”当成食材）；
+      - 泛词：片段本身就是“肉 / 菜 / 海鲜”这类泛称（见 GENERIC_MEAT_VEG）。
+    正则没命中时，再走“裸食材直查”兜底（如只输入“驴肉”“肉”）。
+    专词优先于泛词；找不到明确食材时返回 None。
     """
     if not user_text:
         return None
@@ -119,16 +201,27 @@ def _extract_target_ingredient(user_text, foods):
     if not vocab:
         return None
 
-    for match in _INGREDIENT_TRIGGER.finditer(user_text):
-        segment = match.group(1)
-        # 否定语境：不想吃 / 不要 / 别来，跳过
-        if any(word in segment for word in _NEGATIVE_WORDS):
-            continue
-        if user_text[max(0, match.start() - 1):match.start()] in ("不", "别", "没"):
-            continue
+    for segment in _trigger_segments(user_text):
         hits = [ing for ing in vocab if ing in segment]
         if hits:
             return max(hits, key=len)
+        # 泛称：片段就是泛词本身（“想吃肉”“来点菜”），不含其他修饰
+        if segment in GENERIC_MEAT_VEG:
+            return segment
+    return _match_bare_ingredient(user_text, vocab)
+
+
+def _generic_demand(user_text):
+    """用户原话里是否点名了泛称食材（肉 / 蔬菜 …），返回该泛词或 None。"""
+    for segment in _trigger_segments(user_text):
+        if segment in GENERIC_MEAT_VEG:
+            return segment
+    # 裸输入“肉”“菜”：没有动词也算泛词需求
+    compact = _compact_text(user_text)
+    if compact in GENERIC_MEAT_VEG and not any(
+        word in compact for word in _PAIR_CONTEXT_WORDS + _NEGATIVE_WORDS
+    ):
+        return compact
     return None
 
 
@@ -136,6 +229,62 @@ def _food_has_ingredient(food, target):
     """菜品是否真的含有该食材（只看含食材 / 主要食材，不做模糊联想）。"""
     ingredients = set(food.get("含食材") or []) | set(food.get("主要食材") or [])
     return target in ingredients
+
+
+def _food_ingredients(food):
+    return list(food.get("含食材") or []) + list(food.get("主要食材") or [])
+
+
+def _ingredient_is_meat(ingredient):
+    return any(keyword in ingredient for keyword in MEAT_SEA)
+
+
+def _food_contains_meat(food):
+    """含肉 / 海鲜类食材即命中（主食里带肉丝也算荤）。"""
+    return any(_ingredient_is_meat(ing) for ing in _food_ingredients(food))
+
+
+def _food_is_veg(food):
+    """严格判定“真正的蔬菜 / 素食菜”。
+
+    先剔除：主要食材含 MEAT_SEA（配菜有青菜也不算素菜）。
+    再满足任一即通过：
+      a) 健康标签含“素食”
+      b) 适合人群含“素食者”
+      c) 名称含蔬菜类字眼（沙拉 / 豆腐 / 菌菇 / 凉菜…）
+      d) 主要食材含蔬菜类
+    """
+    main_ingredients = food.get("主要食材") or []
+    if any(_ingredient_is_meat(ing) for ing in main_ingredients):
+        return False
+    if "素食" in (food.get("健康标签") or []):
+        return True
+    if "素食者" in (food.get("适合人群") or []):
+        return True
+    name = str(food.get("名称") or "")
+    if any(hint in name for hint in _VEG_NAME_HINTS):
+        return True
+    return any(hint in ing for ing in main_ingredients for hint in _VEG_HINTS)
+
+
+def _food_matches_generic(food, generic):
+    """泛词按类别分派匹配：泛肉词查肉食，泛菜词查蔬菜，互不串门。"""
+    if generic in GENERIC_MEAT_WORDS:
+        return _food_contains_meat(food)
+    if generic in GENERIC_VEG_WORDS:
+        return _food_is_veg(food)
+    return False
+
+
+def _term_negated(user_text, term):
+    """原话里该食材词是否只出现在否定语境中（不吃驴肉 / 别点白菜）。"""
+    start = user_text.find(term)
+    while start != -1:
+        prefix = user_text[max(0, start - 2):start]
+        if not any(word in prefix for word in ("不", "别", "没", "忌", "免")):
+            return False
+        start = user_text.find(term, start + 1)
+    return True
 
 
 # ---- 明确菜系识别：用户点名某个菜系时，只保留该菜系的菜 ----
@@ -233,7 +382,8 @@ def hard_filter(foods, profile, user_text="", user_forbid=None):
     若对应字段为 null 或空，跳过该条件。
 
     user_text: 用户原话，用于识别“明确点名的食材 / 菜系 / 模糊需求”，可选。
-      识别到食材（如“想吃蜘蛛”）→ 只保留含该食材的菜；
+      识别到食材（如“想吃蜘蛛”）→ 只保留含该食材的菜（泛词宽匹配、专词严匹配，
+      无命中即返回空列表，不做降级）；
       识别到菜系（如“想吃东北菜”）→ 只保留该菜系的菜；
       识别到模糊需求（如“想吃快餐 / 家常菜 / 日料 / 喝汤”）→ 按
       FUZZY_DEMAND_MAP 做包含匹配，只保留命中该类型的菜。
@@ -246,6 +396,13 @@ def hard_filter(foods, profile, user_text="", user_forbid=None):
     """
     # 先针对用户原话提取模糊需求（快餐 / 家常菜 / 日料 / 喝汤…），与 profile 无关
     demand_hits = _fuzzy_demand_hits(user_text)
+
+    # 搭配意图：用户说“配个喝的 / 配个饮料 / 配个汤 / 配个小吃”时，
+    # 原话里的主体食物（如泡面）只是搭配对象，不能当成本次要吃的东西
+    pair_need = profile.get("需搭配") is True
+    pair_target = str(profile.get("今日需求") or "")
+    if pair_target not in ("饮品", "小吃"):
+        pair_target = None
 
     # 忌口可能为 null
     taboos = profile.get("忌口") or []
@@ -263,22 +420,39 @@ def hard_filter(foods, profile, user_text="", user_forbid=None):
 
     # 明确食材 / 明确菜系
     target_ingredient = _extract_target_ingredient(user_text, foods)
+    # 双轨制：泛词（肉 / 菜 / 海鲜…）宽匹配，专词（驴肉 / 白菜…）严匹配
+    is_generic = target_ingredient in GENERIC_MEAT_VEG
     target_cuisine = _extract_target_cuisine(user_text, foods)
 
     result = []
     for food in foods:
+        # ---- 搭配意图：只保留饮品 / 小吃，主体食物的强过滤全部跳过 ----
+        if pair_need:
+            big_category = food.get("品类大类") or ""
+            if pair_target:
+                if pair_target not in big_category:
+                    continue
+            elif not any(cat in big_category for cat in ("饮品", "小吃")):
+                continue
+
         # ---- 模糊需求一票否决（放在最前面，不匹配直接滚蛋）----
-        if demand_hits:
+        if demand_hits and not pair_need:
             # 如果用户提了模糊需求，只要这个菜不匹配任意一个需求，直接滚蛋！
             if not any(_food_matches_fuzzy_demand(food, key) for key in demand_hits):
                 continue
 
-        # ---- 明确食材优先 ----
-        if target_ingredient and not _food_has_ingredient(food, target_ingredient):
-            continue
+        # ---- 明确食材优先（搭配语境下跳过，避免“给泡面配个喝的”只留泡面）----
+        # 泛词：按类别宽匹配（肉 → 肉食，蔬菜 → 蔬菜/素食）
+        # 专词：必须精确命中该食材，绝不降级、不用近似菜凑数
+        if not pair_need and target_ingredient:
+            if is_generic:
+                if not _food_matches_generic(food, target_ingredient):
+                    continue
+            elif not _food_has_ingredient(food, target_ingredient):
+                continue
 
-        # ---- 明确菜系优先 ----
-        if target_cuisine and food.get("菜系") != target_cuisine:
+        # ---- 明确菜系优先（搭配语境下同样跳过）----
+        if not pair_need and target_cuisine and food.get("菜系") != target_cuisine:
             continue
 
         # ---- AI 提取的忌口 ----
@@ -339,6 +513,20 @@ def score_food(food, profile, user_text=""):
                 score += 50
                 reasons.append(f"满足{key}需求+50分")
                 break
+
+    # ---- 0.1 搭配意图：要“配个喝的”时饮品直接强加分 ----
+    if profile.get("需搭配") is True and "饮品" in (food.get("品类大类") or ""):
+        score += 60
+        reasons.append("搭配饮品需求+60分")
+
+    # ---- 0.2 泛称食材宽匹配（泛肉词只吃肉食理由，泛菜词只吃蔬菜理由）----
+    generic_demand = _generic_demand(user_text)
+    if generic_demand and _food_matches_generic(food, generic_demand):
+        score += 40
+        if generic_demand in GENERIC_MEAT_WORDS:
+            reasons.append("满足泛肉食需求+40分")
+        else:
+            reasons.append("满足蔬菜需求+40分")
 
     # ---- 提取菜品字段 ----
     health_tags = food.get("健康标签") or []
@@ -467,7 +655,6 @@ def score_food(food, profile, user_text=""):
     # 6. 主要食材强匹配（解决"想吃面食却给汤打高分"的业务漏洞）
     #    - 面/粉/米线/河粉关键词 + 主要食材含面条/面粉/意面/米线/河粉/米粉/红薯粉，
     #      或品类为"主食"：+30分
-    #    - 肉/牛肉/鸡肉/猪肉/排骨 关键词 + 主要食材含对应肉类：+25分
     #    - 汤/喝汤 关键词 + 品类含"汤"：+25分
     #    - 菜/蔬菜/青菜 关键词 + 主要食材含青菜/生菜/西兰花/白菜：+15分
     # ============================================================
@@ -478,26 +665,6 @@ def score_food(food, profile, user_text=""):
        (any(i in main_ingredients for i in noodle_ingredients) or category == "主食"):
         score += 30
         reasons.append("满足面食需求+30")
-
-    # 肉类匹配：用户提到的肉关键词 → 主要食材里有对应肉
-    meat_map = {
-        "牛肉": ("牛肉",),
-        "鸡肉": ("鸡肉", "鸡腿", "鸡"),
-        "猪肉": ("猪肉",),
-        "排骨": ("排骨",),
-        "羊肉": ("羊肉",),
-        "鸭肉": ("鸭肉",),
-        "鱼": ("鱼片", "鱼排", "鱼丸", "鱼肉"),
-        "肉": ("牛肉", "鸡肉", "猪肉", "排骨", "羊肉", "鸭肉"),
-    }
-    meat_hit = False
-    for meat_kw, meat_ings in meat_map.items():
-        if meat_kw in user_text and any(i in main_ingredients for i in meat_ings):
-            meat_hit = True
-            break
-    if meat_hit:
-        score += 25
-        reasons.append("满足肉食需求+25")
 
     # 汤 / 喝汤 匹配（品类含"汤"才命中，避免名字带"汤"的非汤菜误加分）
     soup_kw = ("汤", "喝汤", "喝碗汤")
@@ -547,13 +714,15 @@ def score_food(food, profile, user_text=""):
     # ============================================================
     # 9. 精准食材强匹配（用户原话直接子串包含 → +60，打破 AI 提取偏差）
     #    命中 菜品主要食材 的任意一项即加分，只加一次不叠加
+    #    泛词（肉 / 菜…）已走 0.2 的宽匹配 +40，不再重复给专词分
     # ============================================================
     precise_ings = food.get("主要食材", []) or []
-    for ing in precise_ings:
-        if ing and ing in user_text:
-            score += 60
-            reasons.append(f"食材「{ing}」精确匹配+60分")
-            break
+    if not generic_demand:
+        for ing in precise_ings:
+            if ing and ing in user_text and not _term_negated(user_text, ing):
+                score += 60
+                reasons.append(f"食材「{ing}」精确匹配+60分")
+                break
 
     # ============================================================
     # 保留原有：历史偏好分
