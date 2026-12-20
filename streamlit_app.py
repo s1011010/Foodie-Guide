@@ -15,8 +15,11 @@ HISTORY_PATH = Path(__file__).resolve().parent / "history.json"
 
 @st.cache_data 
 def load_foods():
-    path = Path(__file__).resolve().parent / "foods_v3.json"
-    return json.loads(path.read_text(encoding="utf-8"))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    json_path = os.path.join(script_dir, "foods_V3.json")
+    st.write(f"当前读取文件路径：{json_path}")
+    with open(json_path, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 # ---------- Session state 初始化 ----------
 for key, default in [

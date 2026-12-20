@@ -13,7 +13,7 @@ from pathlib import Path
 
 random.seed(20261207)
 
-PATH = Path(__file__).resolve().parent / "foods_v3.json"
+PATH = Path(__file__).resolve().parent / "foods_V3.json"
 foods = json.loads(PATH.read_text(encoding="utf-8"))
 
 
