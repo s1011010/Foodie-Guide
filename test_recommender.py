@@ -1,4 +1,4 @@
-"""兼容性自检：foods_v3.json + core/rules.py。
+"""兼容性自检：foods_V3.json + core/rules.py。
 
 直接跑：python test_recommender.py
 """
@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from core.rules import hard_filter, score_food
 
-FOODS_PATH = Path(__file__).resolve().parent / "foods_v3.json"
+FOODS_PATH = Path(__file__).resolve().parent / "foods_V3.json"
 
 
 def main():
@@ -57,7 +57,7 @@ def main():
         assert all(pid in ids for pid in pairs), f"{food['id']} 搭配引用了不存在的 ID"
     print(f"【推荐搭配】{len(foods)} 条全部为 2 个合法 ID")
 
-    print("\n数据源已切换至 foods_v3.json，代码兼容性修复完成，测试通过。")
+    print("\n数据源已切换至 foods_V3.json，代码兼容性修复完成，测试通过。")
 
 
 if __name__ == "__main__":

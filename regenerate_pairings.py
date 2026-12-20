@@ -1,4 +1,4 @@
-"""重新生成 foods_v3.json 的「推荐搭配」。
+"""重新生成 foods_V3.json 的「推荐搭配」。
 
 规则：
 1. 多样性：每种菜的搭配组合互不相同（不会出现两个菜拥有完全相同的两条搭配）。
@@ -262,7 +262,7 @@ def rule_stats(by_id):
 
 
 def main():
-    """重新生成「推荐搭配」并写回 foods_v3.json；可重复调用。"""
+    """重新生成「推荐搭配」并写回 foods_V3.json；可重复调用。"""
     global used_pairs, usage
     used_pairs = set()
     usage = Counter()
