@@ -2,16 +2,15 @@
 import json
 import os
 import re
+import uuid
 from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
 
 from core.ai_utils import extract_profile, ask_about_recommendations_stream, build_picks_context
-from core.history_manager import record_action
+from core.history_manager import HistoryError, clear_history, load_history, record_action
 from core.rules import hard_filter, score_food
-
-HISTORY_PATH = Path(__file__).resolve().parent / "history.json"
 
 @st.cache_data 
 def load_foods():
@@ -48,6 +47,14 @@ for key, default in [
 ]:
     if key not in st.session_state:
         st.session_state[key] = default
+
+
+def _safe_record(food_id, action):
+    """记录历史偏好；失败时存下错误信息，由下一次渲染在页面提示，不阻断主流程。"""
+    try:
+        record_action(food_id, action, st.session_state.user_id)
+    except HistoryError as exc:
+        st.session_state.history_error = str(exc)
 
 
 # ---------- UI 小工具 ----------
@@ -141,6 +148,51 @@ def _format_reasons(reasons):
         else:
             display_reasons.append(f"✅ {r}")
     return display_reasons
+
+
+@st.dialog("📋 全部历史偏好", width="large")
+def show_history_dialog():
+    try:
+        weights = load_history(st.session_state.user_id)
+    except HistoryError as exc:
+        st.error(str(exc))
+        return
+    if not weights:
+        st.info("暂无历史偏好记录")
+        return
+
+    rows = []
+    for rank, (fid, weight) in enumerate(
+        sorted(weights.items(), key=lambda kv: kv[1], reverse=True), start=1
+    ):
+        food = _food_map.get(fid, {})
+        big_cat, sub_cat = food.get("品类大类"), food.get("品类")
+        if big_cat and sub_cat and big_cat != sub_cat:
+            cat_display = f"{big_cat} / {sub_cat}"
+        else:
+            cat_display = big_cat or sub_cat or ""
+
+        big_cuisine, cuisine = food.get("菜系大类"), food.get("菜系")
+        if big_cuisine and cuisine and big_cuisine != cuisine:
+            cuisine_display = f"{big_cuisine} / {cuisine}"
+        else:
+            cuisine_display = cuisine or big_cuisine or ""
+
+        price = food.get("价格")
+        rows.append(
+            {
+                "排名": rank,
+                "ID": fid,
+                "名称": food.get("名称", "（菜品已不存在）"),
+                "价格": f"¥{price}" if price is not None else "-",
+                "历史权重": weight,
+                "品类": cat_display or "-",
+                "菜系": cuisine_display or "-",
+            }
+        )
+
+    st.caption(f"共 {len(rows)} 道菜品，按历史权重从高到低排序（查看详情 +1，点「就这个了」+5）")
+    st.dataframe(rows, use_container_width=True, hide_index=True)
 
 
 @st.dialog("菜品详情")
@@ -267,7 +319,7 @@ def _render_detail_body(food, score, reasons, foods):
         type="primary",
         use_container_width=True,
     ):
-        record_action(food["id"], "confirm")
+        _safe_record(food["id"], "confirm")
         st.session_state.confirmed_food = food
         st.session_state.selected_food = food            
         st.session_state.locked_food_id = food["id"]     
@@ -365,7 +417,17 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-# ---------- 侧边栏：历史偏好 / 重新生成搭配 / 数据概览 ----------
+# ---------- 匿名用户 ID：尽量写进 URL，刷新后仍能找回云端历史 ----------
+_user_id = (
+    st.query_params.get("user_id")
+    or st.session_state.get("user_id")
+    or str(uuid.uuid4())
+)
+st.session_state.user_id = _user_id
+if st.query_params.get("user_id") != _user_id:
+    st.query_params["user_id"] = _user_id
+
+# ---------- 侧边栏：历史偏好 / 查看全部 / 数据概览 ----------
 foods = load_foods()
 _food_map = {f["id"]: f for f in foods}
 
@@ -373,12 +435,18 @@ with st.sidebar:
     st.header("⚙️ 偏好设置")
     st.write("系统会根据您的历史点餐记录，为您偏爱的事物加分。")
 
-    # 🏆 你的最爱 Top 3：读取 history.json，按权重降序
+    # 上一步写入历史失败时，在这里明确提示（不静默失败）
+    _history_error = st.session_state.pop("history_error", None)
+    if _history_error:
+        st.error(_history_error)
+
+    # 🏆 你的最爱 Top 3：从历史偏好（云端 / 本地回退）读取，按权重降序
     st.subheader("🏆 你的最爱 Top 3")
     try:
-        _weights = json.loads(HISTORY_PATH.read_text(encoding="utf-8")) or {}
-    except Exception:
+        _weights = load_history(st.session_state.user_id)
+    except HistoryError as exc:
         _weights = {}
+        st.error(str(exc))
     _top3 = sorted(_weights.items(), key=lambda kv: kv[1], reverse=True)[:3]
     if _top3:
         for _rank, (_fid, _weight) in enumerate(_top3, start=1):
@@ -387,25 +455,27 @@ with st.sidebar:
     else:
         st.caption("还没有记录，查看详情或选择菜品后会自动累计。")
 
-    if st.button("🗑️ 清空历史偏好", use_container_width=True):
-        try:
-            HISTORY_PATH.write_text("{}", encoding="utf-8")
-        except Exception:
-            pass
+    if st.session_state.pop("history_cleared_notice", False):
         st.success("✅ 历史偏好已清空！")
 
-    if st.button("🔄 重新生成搭配", use_container_width=True):
+    if st.button("🗑️ 清空历史偏好", use_container_width=True):
         try:
-            import regenerate_pairings
-            regenerate_pairings.main()
-            load_foods.clear()
-            st.success("✅ 推荐搭配已重新生成！")
+            clear_history(st.session_state.user_id)
+        except HistoryError as exc:
+            st.error(str(exc))
+        else:
+            st.session_state.history_cleared_notice = True
             st.rerun()
-        except Exception as exc:
-            st.error(f"重新生成搭配失败：{exc}")
+
+    if st.button("📋 查看全部", use_container_width=True):
+        st.session_state.show_all_history = True
 
     st.divider()
     st.caption(f"📊 当前数据：{len(foods)} 道菜品，{len({f.get('品类大类') for f in foods})} 大品类")
+
+# ---- 历史偏好弹窗：关闭后回到主页，不影响主推荐区域 ----
+if st.session_state.pop("show_all_history", False):
+    show_history_dialog()
 
 st.title("🍽️ 美食推荐助手")
 st.caption("说一句今天的情况，AI 帮你挑好吃的")
@@ -583,7 +653,7 @@ if all_res:
                     left_b, right_b = st.columns(2)
                     with left_b:
                         if st.button("🔎 查看详情", key=f"detail_{food['id']}", use_container_width=True):
-                            record_action(food["id"], "view")
+                            _safe_record(food["id"], "view")
                             st.session_state.detail_food = food
                             st.session_state.detail_score = score
                             st.session_state.detail_reason = reasons
@@ -591,7 +661,7 @@ if all_res:
                             st.rerun()
                     with right_b:
                         if st.button("✅ 就这个了", key=f"confirm_{food['id']}", type="primary", use_container_width=True):
-                            record_action(food["id"], "confirm")
+                            _safe_record(food["id"], "confirm")
                             st.session_state.confirmed_food = food
                             st.session_state.selected_food = food            
                             st.session_state.locked_food_id = food["id"]     
